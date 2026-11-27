@@ -15,7 +15,7 @@ import type { Rect } from "./types";
 /** CLI `--pad L,R,T,B` 的约束：各边外扩百分比 0–200，全 0 拒绝。 */
 export const EXPAND_PAD_MAX = 200;
 
-/** 主面板工作流：selection = 框选局部重绘（默认），expand = 阔图扩图（仅 Siliconed）。 */
+/** 主面板工作流：selection = 框选局部重绘（默认），expand = 阔图扩图（仅 Siliconed / RunningHub）。 */
 export type PanelWorkflow = "selection" | "expand";
 
 /** CLI `--max-sample` 的取值范围与步进（采样长边上限）。 */

@@ -5,7 +5,14 @@ import type { RedrawSettings } from "../settings/types";
 import { comfyGenerate, comfyProbe } from "./comfyui";
 import { customGenerate } from "./custom";
 import { iopaintGenerate, iopaintProbe } from "./iopaint";
-import { runningHubGenerate, runningHubProbe } from "./runninghub";
+import {
+  isWorkflowEndpoint,
+  runningHubGenerate,
+  runningHubProbe,
+  runningHubUploadImage,
+} from "./runninghub";
+import { compositeMaskIntoAlphaBase64 } from "./maskAlpha";
+import { stripDataUri } from "./http";
 import {
   siliconedExpandGenerate,
   siliconedGenerate,
@@ -106,10 +113,21 @@ export const generateWithProvider = async (
     height,
     aspect: nearestAspect(width, height),
   };
+  // 阔图 pad 百分比（相对原图对应边）：RH 无痕扩图工作流使用；Siliconed 不用 vars
+  if (input.expand) {
+    vars.padTop = input.expand.pads.top;
+    vars.padRight = input.expand.pads.right;
+    vars.padBottom = input.expand.pads.bottom;
+    vars.padLeft = input.expand.pads.left;
+  }
 
-  // 阔图仅 Siliconed 支持：UI 层拦截失效时的兜底
-  if (input.expand && model.provider !== "siliconed") {
-    throw new ProviderError("terminal", "扩图仅支持 Siliconed");
+  // 阔图支持 Siliconed / RunningHub：其他平台 UI 拦截失效时的兜底
+  if (
+    input.expand &&
+    model.provider !== "siliconed" &&
+    model.provider !== "runninghub"
+  ) {
+    throw new ProviderError("terminal", "扩图仅支持 Siliconed / RunningHub");
   }
 
   switch (model.provider) {
@@ -129,21 +147,42 @@ export const generateWithProvider = async (
       return image.b64Json;
     }
     case "runninghub": {
+      const endpoint = settings.rhEndpoint || model.rhEndpoint || "";
       const bodyTemplate =
         settings.rhBodyTemplate || model.rhBodyTemplate || "";
       // 模板含 {{mask}} 才追加双图角色前缀（单图模板加前缀会提到不存在的「图2」）
       const usesMask = bodyTemplate.includes("{{mask}}");
+      // 工作流 API：图片节点校验超长 data URI 会递归溢出，按官方约定先上传
+      // 素材库、节点填返回的 fileName；标准模型 API 保持 data URI 直传。
+      // 选区路径先把蒙版白区合成进 alpha（工作流由 alpha 派生蒙版，无独立蒙版参数），
+      // 再上传带 alpha 的 PNG；扩图（无蒙版）与含 {{mask}} 的自定义模板直接上传原图
+      let image = imageDataUri;
+      if (isWorkflowEndpoint(endpoint)) {
+        let pngBase64 = stripDataUri(imageDataUri);
+        if (!usesMask && maskDataUri) {
+          pngBase64 = compositeMaskIntoAlphaBase64(
+            pngBase64,
+            stripDataUri(maskDataUri),
+          );
+        }
+        image = await runningHubUploadImage(
+          settings.rhBaseUrl,
+          apiKey,
+          pngBase64,
+          settings.requestTimeoutMs,
+        );
+      }
       return runningHubGenerate(
         {
           baseUrl: settings.rhBaseUrl,
-          endpoint: settings.rhEndpoint || model.rhEndpoint || "",
+          endpoint,
           bodyTemplate,
           timeoutMs: settings.requestTimeoutMs,
         },
         apiKey,
         usesMask
-          ? { ...vars, prompt: [IMAGE_ROLE_PREFIX, prompt].join("\n") }
-          : vars,
+          ? { ...vars, image, prompt: [IMAGE_ROLE_PREFIX, prompt].join("\n") }
+          : { ...vars, image },
       );
     }
     case "comfyui":

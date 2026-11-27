@@ -14,10 +14,16 @@ describe("promptBlocksSubmit", () => {
   });
 
   it("其他 provider：空 / 纯空白提示词仍阻断", () => {
-    for (const provider of ["ark", "runninghub", "comfyui", "iopaint", "custom"] as const) {
+    for (const provider of ["ark", "comfyui", "iopaint", "custom"] as const) {
       assert.equal(promptBlocksSubmit(provider, ""), true, provider);
       assert.equal(promptBlocksSubmit(provider, "  "), true, provider);
     }
+  });
+
+  it("RunningHub：移除/局部重绘工作流空提示词放行（工作流内部分支判定移除）", () => {
+    assert.equal(promptBlocksSubmit("runninghub", ""), false);
+    assert.equal(promptBlocksSubmit("runninghub", "  "), false);
+    assert.equal(promptBlocksSubmit("runninghub", "重绘天空"), false);
   });
 
   it("任意 provider 填写了提示词都放行", () => {
@@ -41,6 +47,7 @@ describe("promptBlocksSubmit", () => {
     assert.equal(promptBlocksSubmit("siliconed", "", "expand"), false);
     assert.equal(promptBlocksSubmit("siliconed", "   ", "expand"), false);
     assert.equal(promptBlocksSubmit("ark", "", "expand"), false);
+    assert.equal(promptBlocksSubmit("runninghub", "", "expand"), false);
     assert.equal(promptBlocksSubmit("custom", "", "expand"), false);
     assert.equal(promptBlocksSubmit("ark", "把天空换成晚霞", "expand"), false);
   });

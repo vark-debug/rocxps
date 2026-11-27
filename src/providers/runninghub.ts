@@ -5,19 +5,23 @@ import {
   ProviderError,
   renderTemplate,
   sleep,
+  toProviderError,
 } from "./http";
+import { base64ToBytes } from "../ps/pngDecoder";
 import type { TemplateVars } from "./types";
 
 /**
- * RunningHub 标准模型 API：提交任务（同步返回 taskId）→ 轮询 /openapi/v2/query
+ * RunningHub API：提交任务（同步返回 taskId）→ 轮询 /openapi/v2/query
  * → SUCCESS 后下载结果 URL 转 base64（结果链接仅 24 小时有效）。
- * 输入图支持 data URI，免去先上传媒体。
+ * 标准模型 API 输入图支持 data URI 直传；工作流 API（/openapi/v2/run/workflow/<id>，
+ * 请求体按 nodeInfoList 传节点参数）必须先上传素材库、节点填 fileName——
+ * 图片节点校验超长 data URI 会触发 Python 递归溢出（prompt_outputs_failed_validation）。
  */
 
 export interface RunningHubConfig {
   /** 平台域名，如 https://www.runninghub.cn（国际站 runninghub.ai）。 */
   baseUrl: string;
-  /** 提交接口路径，如 /openapi/v2/alibaba/qwen-image-2.0/image-edit。 */
+  /** 提交接口路径，如 /openapi/v2/run/workflow/2111655921838546945。 */
   endpoint: string;
   /** JSON 请求体模板。 */
   bodyTemplate: string;
@@ -52,6 +56,65 @@ const failMessage = (res: RunningHubResponse): string => {
 
 const resultUrl = (res: RunningHubResponse): string | undefined =>
   res.results?.find((r) => typeof r.url === "string" && r.url)?.url ?? undefined;
+
+/** 上传接口（官方「工作流完整接入示例」所用路径）。 */
+const UPLOAD_PATH = "/task/openapi/upload";
+
+/** 是否为 ComfyUI 工作流 API（节点参数按 nodeInfoList 传递）。 */
+export const isWorkflowEndpoint = (endpoint: string): boolean =>
+  endpoint.includes("/openapi/v2/run/workflow/");
+
+/**
+ * 上传图片到 RunningHub 素材库，返回可直接填入加载节点 fieldValue 的
+ * fileName（服务器相对路径，如 api/xxx.png，与官方上传文档一致）。
+ *
+ * 工作流 API 必须走上传而不是 data URI：图片节点（LoadImageGoohai）在自定义
+ * 校验阶段处理超长 base64 字符串会抛 Python 递归溢出
+ * （maximum recursion depth exceeded → prompt_outputs_failed_validation）。
+ * 单文件上限 30MB（文档值），当前抓取尺寸限制下不会触及。
+ */
+export async function runningHubUploadImage(
+  baseUrl: string,
+  apiKey: string,
+  pngBase64: string,
+  timeoutMs: number,
+): Promise<string> {
+  const base = trimBase(baseUrl);
+  if (!base) throw new ProviderError("terminal", "请先在设置中填写 RunningHub 平台地址");
+  if (typeof FormData === "undefined" || typeof Blob === "undefined") {
+    throw new ProviderError(
+      "terminal",
+      "当前 UXP 版本不支持 multipart 上传，无法向 RunningHub 提交图片",
+    );
+  }
+  const form = new FormData();
+  form.append("apiKey", apiKey);
+  form.append("fileType", "input");
+  form.append(
+    "file",
+    new Blob([base64ToBytes(pngBase64)], { type: "image/png" }),
+    `rocxps-${Date.now()}.png`,
+  );
+  const res = await fetchWithTimeout(
+    `${base}${UPLOAD_PATH}`,
+    { method: "POST", headers: { Authorization: `Bearer ${apiKey}` }, body: form },
+    Math.min(timeoutMs, 60_000),
+  );
+  if (!res.ok) throw await toProviderError(res);
+  const out = (await res.json()) as {
+    code?: number;
+    msg?: string;
+    data?: { fileName?: string };
+  };
+  const fileName = out.data?.fileName;
+  if (out.code !== 0 || !fileName) {
+    throw new ProviderError(
+      "retryable",
+      `RunningHub 上传失败：${(out.msg || "未知错误").trim()}（code=${out.code ?? "?"}）`,
+    );
+  }
+  return fileName;
+}
 
 export async function runningHubGenerate(
   cfg: RunningHubConfig,

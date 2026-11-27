@@ -58,7 +58,7 @@ export interface RedrawSettings {
   /** 当前平台；决定设置面板展示哪些模型与哪些平台专属参数。 */
   providerId: ProviderId;
   modelId: string;
-  /** 主面板工作流：selection 框选局部重绘（默认）/ expand 阔图扩图（仅 Siliconed）。 */
+  /** 主面板工作流：selection 框选局部重绘（默认）/ expand 阔图扩图（仅 Siliconed / RunningHub）。 */
   panelWorkflow: PanelWorkflow;
   /** 扩图采样长边上限（--max-sample，1024–3840 步进 128；缺省走 CLI 默认 2048）。 */
   expandMaxSample: number;

@@ -507,7 +507,7 @@ export const RedrawPanel = () => {
     setLimitNotice("");
     const text = (promptOverride ?? prompt).trim();
 
-    // ---- 阔图工作流：仅 Siliconed，无选区 / 蒙版 / 模板 ----
+    // ---- 阔图工作流：仅 Siliconed / RunningHub，无选区 / 蒙版 / 模板 ----
     if (workflow === "expand") {
       let settings: RedrawSettings;
       try {
@@ -518,8 +518,8 @@ export const RedrawPanel = () => {
       }
       const provider = getCatalogModel(settings.modelId).provider;
       setSiliconedSel(provider === "siliconed");
-      if (provider !== "siliconed") {
-        setLimitNotice("扩图仅支持 Siliconed：请先在设置中切换模型");
+      if (provider !== "siliconed" && provider !== "runninghub") {
+        setLimitNotice("扩图仅支持 Siliconed / RunningHub：请先在设置中切换模型");
         return;
       }
       // 提示词是固定句子的补充，可留空（promptPolicy 对 expand 恒放行）

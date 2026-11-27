@@ -902,7 +902,7 @@ export const enqueueCapture = async (options: EnqueueOptions): Promise<QueueJob>
 export interface EnqueueExpandOptions {
   prompt: string;
   capture: ExpandCaptureResult;
-  /** 入队时生效的设置（provider 必须是 Siliconed）。 */
+  /** 入队时生效的设置（provider 必须是 Siliconed / RunningHub）。 */
   settings: RedrawSettings;
 }
 
@@ -926,8 +926,8 @@ export const enqueueExpandCapture = async (
     );
   }
   const model = getCatalogModel(settings.modelId);
-  if (model.provider !== "siliconed") {
-    throw new Error("扩图仅支持 Siliconed：请先在设置中切换模型");
+  if (model.provider !== "siliconed" && model.provider !== "runninghub") {
+    throw new Error("扩图仅支持 Siliconed / RunningHub：请先在设置中切换模型");
   }
   const id = newJobId();
   const files = await queueStore.persistExpandCapture(id, capture);

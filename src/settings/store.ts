@@ -1,7 +1,6 @@
 import { uxp } from "../globals";
 import {
-  RH_DEFAULT_BODY_TEMPLATE,
-  RH_QWEN_BODY_LEGACY,
+  migrateRhLegacy,
 } from "../providers/catalog";
 import type { ProviderId } from "../providers/types";
 import {
@@ -129,10 +128,18 @@ export const loadSettings = async (): Promise<RedrawSettings> => {
     const file = await folder.getEntry(SETTINGS_FILE);
     if (!file) return { ...DEFAULT_SETTINGS };
     const merged = { ...DEFAULT_SETTINGS, ...JSON.parse(await file.read()) };
-    // 旧版千问模板只传原图，升级后自动补上通道图；用户自定义过的模板不受影响
-    if (merged.rhBodyTemplate === RH_QWEN_BODY_LEGACY) {
-      merged.rhBodyTemplate = RH_DEFAULT_BODY_TEMPLATE;
-    }
+    // 旧版 RunningHub 配置迁移（纯函数见 catalog.ts）：endpoint/请求体均为旧默认
+    // （标准模型 API）→ 一并升级为新工作流默认；用户自定义过任一项则原样保留
+    // （旧标准 API 在 RH 侧仍可用）。旧模型 id 映射为新移除/局部重绘模型，
+    // 避免 getCatalogModel 兜底到 CATALOG[0] 方舟模型
+    Object.assign(
+      merged,
+      migrateRhLegacy({
+        rhEndpoint: merged.rhEndpoint,
+        rhBodyTemplate: merged.rhBodyTemplate,
+        modelId: merged.modelId,
+      }),
+    );
     // 提示词模板槽位固定：旧配置缺字段或长度不符时补齐 / 截断，避免主面板渲染越界；
     // 老模板没有 providerId（跟随当前服务商），未知 providerId 原样保留供 UI 标记失效
     merged.promptTemplates = normalizePromptTemplates(
