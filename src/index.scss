@@ -354,6 +354,11 @@ textarea {
   color: #d0d0d0;
 }
 
+// 队列标题内的画布保护提示（进行中状态）：与警告条同色的强调
+.redraw-panel__queue-guard {
+  color: #d8a219;
+}
+
 .redraw-panel__queue-tools {
   display: flex;
   align-items: center;

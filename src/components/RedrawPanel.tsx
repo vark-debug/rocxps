@@ -244,6 +244,13 @@ export const RedrawPanel = () => {
   const [queuePaused, setQueuePaused] = useState(() => queueStore.isPaused());
   const [templates, setTemplates] = useState<PromptTemplate[]>([]);
   const [limitNotice, setLimitNotice] = useState("");
+  const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 临时通知：默认 3s 自动消失；校验/风险类提示传 5000（按重要性 3-5s）。 */
+  const showNotice = (msg: string, ms = 3000) => {
+    if (noticeTimer.current) clearTimeout(noticeTimer.current);
+    setLimitNotice(msg);
+    noticeTimer.current = setTimeout(() => setLimitNotice(""), ms);
+  };
   /** 当前设置里的模型是否属于 Siliconed（决定空提示词与 1.4× 外扩是否启用）。 */
   const [siliconedSel, setSiliconedSel] = useState(false);
   /** Siliconed 处理方式（auto / remove / redraw），持久化到设置。 */
@@ -257,6 +264,12 @@ export const RedrawPanel = () => {
   const [upscaleStartedAt, setUpscaleStartedAt] = useState<number | null>(null);
   const [upscaleNotice, setUpscaleNotice] = useState("");
   const [upscaleError, setUpscaleError] = useState("");
+  // 超分结果摘要较长（含尺寸/倍率/备注），5s 后自动消失
+  useEffect(() => {
+    if (!upscaleNotice) return;
+    const t = setTimeout(() => setUpscaleNotice(""), 5000);
+    return () => clearTimeout(t);
+  }, [upscaleNotice]);
   /** 任务队列折叠状态（持久化到设置；折叠后编辑区吃掉剩余高度）。 */
   const [queueCollapsed, setQueueCollapsed] = useState(false);
   /** 提示词编辑区折叠（持久化到设置；队列区的暂停/清空按钮不受影响）。 */
@@ -272,9 +285,7 @@ export const RedrawPanel = () => {
     ? busy
       ? " · 收尾中（渲染结束后暂停生效）"
       : " · 已暂停"
-    : busy
-      ? " · 进行中"
-      : "";
+    : "";
   const tick = useTick(busy || upscaleBusy);
 
   // 选区浮窗任务栏：主面板挂载即静默运行；「浮层」开关控制启停，
@@ -526,12 +537,12 @@ export const RedrawPanel = () => {
       const provider = getCatalogModel(settings.modelId).provider;
       setSiliconedSel(provider === "siliconed");
       if (provider !== "siliconed" && provider !== "runninghub") {
-        setLimitNotice("扩图仅支持 Siliconed / RunningHub：请先在设置中切换模型");
+        showNotice("扩图仅支持 Siliconed / RunningHub：请先在设置中切换模型", 5000);
         return;
       }
       // 提示词是固定句子的补充，可留空（promptPolicy 对 expand 恒放行）
       if (promptBlocksSubmit(provider, text, "expand")) {
-        setLimitNotice("请先填写提示词");
+        showNotice("请先填写提示词", 5000);
         return;
       }
       let ec = expandCapture;
@@ -554,7 +565,7 @@ export const RedrawPanel = () => {
         });
         // 释放面板内存中的大图；队列已持有落盘路径
         setExpandCapture(null);
-        setLimitNotice(
+        showNotice(
           queueStore.isPaused() ? "已加入队列（队列已暂停）" : "已加入队列",
         );
       } catch (err) {
@@ -569,7 +580,7 @@ export const RedrawPanel = () => {
       ...(settingsOverride ? { settingsOverride } : {}),
       reuseCapture: capture ?? undefined,
       onCaptureBusy: setCaptureBusy,
-      onNotice: setLimitNotice,
+      onNotice: showNotice,
     });
     if (outcome.ok) {
       setSiliconedSel(outcome.provider === "siliconed");
@@ -583,7 +594,7 @@ export const RedrawPanel = () => {
         setSiliconedSel(outcome.provider === "siliconed");
         setSiliconMode(outcome.siliconedMode);
       }
-      if (outcome.kind === "notice") setLimitNotice(outcome.message);
+      if (outcome.kind === "notice") showNotice(outcome.message, 5000);
       else setGrabError(outcome.message);
     }
   };
@@ -601,7 +612,7 @@ export const RedrawPanel = () => {
       isMac: isMacHost(),
     });
     if (decision.kind !== "generate") {
-      setLimitNotice(decision.message);
+      showNotice(decision.message, 5000);
       return;
     }
     await generate(decision.prompt, decision.override);
@@ -609,7 +620,7 @@ export const RedrawPanel = () => {
 
   const cancelJob = async (id: string) => {
     const outcome = await queueRunner.cancel(id);
-    setLimitNotice(outcome.message);
+    showNotice(outcome.message);
   };
 
   /**
@@ -658,12 +669,6 @@ export const RedrawPanel = () => {
           </sp-button>
         </div>
       </header>
-
-      {busy && (
-        <div className="redraw-panel__warning">
-          有任务进行中：请勿修改画布（如裁切、修改分辨率），否则结果可能贴错位置
-        </div>
-      )}
 
       {limitNotice && <div className="redraw-panel__warning">{limitNotice}</div>}
 
@@ -881,6 +886,13 @@ export const RedrawPanel = () => {
         <div className="redraw-panel__queue-head">
           <span className="redraw-panel__queue-title">
             任务队列{queueStatusSuffix}
+            {busy && !queuePaused && (
+              <span>
+                {" · 进行中（"}
+                <span className="redraw-panel__queue-guard">请勿修改画布</span>
+                {"）"}
+              </span>
+            )}
           </span>
           <span className="redraw-panel__queue-tools">
             {/* 暂停 / 开始是全局执行开关：空队列时也要能看到（「先暂停再批量做选区」）。
@@ -899,7 +911,7 @@ export const RedrawPanel = () => {
               quiet
               onclick={() => {
                 queueStore.clearFinished();
-                setLimitNotice("已清空已完成 / 已取消项");
+                showNotice("已清空已完成 / 已取消项");
               }}
               disabled={busy}
             >
