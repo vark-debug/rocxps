@@ -13,7 +13,7 @@ export { validateGenerateFlow };
 
 /**
  * 从当前选区直接入队的共享流程（src/task/queue-pause-plan.md §2）：
- * 主面板 generate() 与选区浮窗（SelectionPanel 工具栏）调用同一实现，
+ * 主面板 generate() 与选区浮窗（useSelectionToolbar 工具栏）调用同一实现，
  * 避免双入口行为漂移。
  *
  * 语义（与主面板 selection 工作流一致）：

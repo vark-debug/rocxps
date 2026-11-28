@@ -38,6 +38,7 @@ import { generateFromSelection } from "../task/generateFlow";
 import { uxp } from "../globals";
 import { openUXPPanel } from "../api/uxp";
 import { promptBlocksSubmit } from "../task/promptPolicy";
+import { useSelectionToolbar } from "../hooks/useSelectionToolbar";
 
 const pluginId = uxp.entrypoints._pluginInfo.id;
 
@@ -236,6 +237,8 @@ export const RedrawPanel = () => {
   const [expandCapture, setExpandCapture] = useState<ExpandCaptureResult | null>(null);
   const [captureBusy, setCaptureBusy] = useState(false);
   const [grabError, setGrabError] = useState("");
+  /** 选区浮窗任务栏开关（会话级，不持久化；默认开启）。 */
+  const [toolbarEnabled, setToolbarEnabled] = useState(true);
   const [queue, setQueue] = useState<QueueJob[]>(() => queueStore.list());
   /** 队列暂停状态（随 store 订阅同步；持久化在 queue.json）。 */
   const [queuePaused, setQueuePaused] = useState(() => queueStore.isPaused());
@@ -273,6 +276,10 @@ export const RedrawPanel = () => {
       ? " · 进行中"
       : "";
   const tick = useTick(busy || upscaleBusy);
+
+  // 选区浮窗任务栏：主面板挂载即静默运行；「浮层」开关控制启停，
+  // 主面板抓取（executeAsModal）模态期间抑制浮现
+  useSelectionToolbar({ enabled: toolbarEnabled, paused: captureBusy });
 
   // 队列运行时初始化 + 订阅；面板关闭不影响已入队任务
   useEffect(() => {
@@ -636,7 +643,8 @@ export const RedrawPanel = () => {
             className="redraw-panel__settings-btn"
             variant="secondary"
             quiet
-            onclick={() => openUXPPanel(`${pluginId}.selection`)}
+            selected={toolbarEnabled}
+            onclick={() => setToolbarEnabled((v) => !v)}
           >
             浮层
           </sp-button>

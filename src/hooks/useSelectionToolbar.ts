@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { photoshop } from "../globals";
 import { readSelection, type SelectionInfo } from "../ps/selection";
 import { readCanvasView, placeToolbar } from "../ps/canvasView";
@@ -13,7 +13,7 @@ import {
 } from "../native/toolbar";
 
 /**
- * 选区上下文任务栏（实验）：独立 UXP 面板 + 原生浮窗任务栏（hybrid C++）。
+ * 选区上下文任务栏：挂载在主面板内的原生浮窗任务栏（hybrid C++）。
  *
  * 显隐机制（事件驱动 + 可见时保底轮询）：
  * - 主路径：Photoshop 的选区操作（画选框、魔棒、载入选区）广播 batchPlay
@@ -30,9 +30,13 @@ import {
  *   钳制进可见画布，规则见 canvasViewMath；视口读取失败退回 native 固定
  *   位置）、NonactivatingPanel 不抢 PS 焦点；
  * - JS 是唯一状态源：显隐/两态/操作反馈经 setToolbarState 推送，native 侧
- *   UI = f(state)；点击/输入经 waitToolbarEvent 回传（Promise 循环）；
- * - 实验性：hybrid 画 UI 属官方未支持路径，PS 大版本更新需复测（POC 教训：
- *   窗口操作只在 PS 主线程、schedule 回调不释放 task）。
+ *   UI = f(state)；点击/输入经 waitToolbarEvent 回传（Promise 循环）。
+ *
+ * 生命周期：
+ * - `enabled`：主面板「浮层」开关（会话级）。关闭即停监听、收浮窗，事件
+ *   循环靠代际令牌终止（waitToolbarEvent 无取消 API，过期事件直接丢弃）；
+ * - `paused`：主面板抓取（executeAsModal）模态期间抑制——不读选区、隐藏
+ *   浮窗，模态结束自动恢复浮现。
  */
 
 /** 浮窗可见时的保底轮询间隔；不可见时完全停止。 */
@@ -53,29 +57,41 @@ const PROMPT_PLACEHOLDER = "描述要生成的内容…";
 /** 入队成功后横幅保持的时长；之后 native 播 1.5s 淡出并自动收起浮窗。 */
 const HIDE_AFTER_ENQUEUE_MS = 1200;
 
-/** 事件循环是否在跑（浮窗生命周期内常驻，close 后退出、下次浮现重启）。 */
-const loopRunningRef = { current: false };
-
-export const SelectionPanel = () => {
-  const [listening, setListening] = useState(false);
-  /** historyStateChanged 是否注册成功（撤销/取消选择依赖它）。 */
-  const [historyOk, setHistoryOk] = useState<boolean | null>(null);
-  const [selText, setSelText] = useState("");
-  /** 操作反馈（主面板同步显示一份；浮窗内的显示经 setToolbarState 推送）。 */
-  const [statusText, setStatusText] = useState("");
-  const [statusError, setStatusError] = useState(false);
+export const useSelectionToolbar = ({
+  enabled,
+  paused,
+}: {
+  enabled: boolean;
+  paused: boolean;
+}) => {
   /** 输入框实时草稿：native 逐键回传 input 事件，提交以此为准。 */
   const draftRef = useRef("");
   const busyRef = useRef(false);
   const lastTextRef = useRef("");
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  /** 事件循环是否在跑（浮窗生命周期内常驻，close 后退出、下次浮现重启）。 */
+  const loopRunningRef = useRef(false);
+  /**
+   * 事件循环代际令牌：stop() 时 +1，循环内每次取到事件先比对，过期即退出。
+   * 解决 waitToolbarEvent 无取消 API 下「开关关闭后旧循环仍挂在 pending
+   * promise 上」的终止问题。
+   */
+  const loopGenRef = useRef(0);
+  const enabledRef = useRef(enabled);
+  const pausedRef = useRef(paused);
+  /** paused 上升/下降沿检测（render 主体会同步 pausedRef，effect 内需另存前值）。 */
+  const prevPausedRef = useRef(paused);
+  enabledRef.current = enabled;
+  pausedRef.current = paused;
 
   /** 推送浮窗 UI 状态（幂等；fire-and-forget，错误走 native error 事件）。 */
   const pushUi = (patch: ToolbarUiState) => {
     void setToolbarState(patch).catch((err) => {
-      setStatusText(err instanceof Error ? err.message : String(err));
-      setStatusError(true);
+      console.warn(
+        "[selection-toolbar] setToolbarState 失败:",
+        err instanceof Error ? err.message : String(err),
+      );
     });
   };
 
@@ -92,6 +108,7 @@ export const SelectionPanel = () => {
   };
 
   const checkSelection = async () => {
+    if (pausedRef.current) return;
     let text = "";
     let selInfo: SelectionInfo | null = null;
     try {
@@ -108,7 +125,6 @@ export const SelectionPanel = () => {
     }
     if (text === lastTextRef.current) return;
     lastTextRef.current = text;
-    setSelText(text);
     if (text) {
       // 选区锚点定位（三场景规则见 canvasViewMath.placeToolbar）：读取视口
       // 失败（旋转画布/版本不支持等）时 anchor 为 null → 退回 native 固定定位；
@@ -144,8 +160,10 @@ export const SelectionPanel = () => {
           }),
         )
         .catch((err) => {
-          setStatusText(err instanceof Error ? err.message : String(err));
-          setStatusError(true);
+          console.warn(
+            "[selection-toolbar] showToolbar 失败:",
+            err instanceof Error ? err.message : String(err),
+          );
         });
       startPolling();
       void runEventLoop();
@@ -161,6 +179,7 @@ export const SelectionPanel = () => {
   };
 
   const stop = async () => {
+    loopGenRef.current += 1;
     for (const events of [BASE_EVENTS, HISTORY_EVENTS]) {
       try {
         await photoshop.action.removeNotificationListener(
@@ -174,10 +193,7 @@ export const SelectionPanel = () => {
     if (debounceRef.current) clearTimeout(debounceRef.current);
     stopPolling();
     lastTextRef.current = "";
-    setSelText("");
     void hideToolbar().catch(() => undefined);
-    setListening(false);
-    setHistoryOk(null);
   };
 
   const start = async () => {
@@ -185,17 +201,16 @@ export const SelectionPanel = () => {
       BASE_EVENTS,
       onSelectionEvent,
     );
-    let ok: boolean | null = true;
     try {
       await photoshop.action.addNotificationListener(
         HISTORY_EVENTS,
         onSelectionEvent,
       );
     } catch {
-      ok = false;
+      console.warn(
+        "[selection-toolbar] historyStateChanged 监听注册失败（该宿主不支持），由可见期保底轮询兜底",
+      );
     }
-    setHistoryOk(ok);
-    setListening(true);
     // 启用时立即同步一次当前状态
     void checkSelection();
   };
@@ -214,15 +229,13 @@ export const SelectionPanel = () => {
     return msg;
   };
 
-  /** 通用操作执行器：busy 防重入；结果同时反馈到主面板与浮窗。 */
+  /** 通用操作执行器：busy 防重入；结果经浮窗横幅/按钮态反馈。 */
   const runAction = async (action: () => Promise<string>) => {
     if (busyRef.current) return;
     busyRef.current = true;
     pushUi({ busy: true });
     try {
       const message = await action();
-      setStatusText(message);
-      setStatusError(false);
       // 入队成功：整窗横幅反馈（不跳回按钮态），约 1.2s 后自动收起。
       // 清空 lastTextRef，允许同选区通过新的选区操作重新唤起。
       pushUi({
@@ -240,8 +253,7 @@ export const SelectionPanel = () => {
       }, HIDE_AFTER_ENQUEUE_MS);
     } catch (err) {
       const msg = friendlyPsBusyError(err);
-      setStatusText(msg);
-      setStatusError(true);
+      console.warn("[selection-toolbar] 浮窗操作失败:", msg);
       pushUi({ mode: "buttons", status: msg, statusError: true, busy: false });
     } finally {
       busyRef.current = false;
@@ -271,24 +283,30 @@ export const SelectionPanel = () => {
   };
 
   /**
-   * 浮窗事件循环（Promise 链）：close 后退出，浮窗下次浮现时幂等重启。
-   * native 事件：click{id}（gen/remove/submit/cancel/close）、input{value}
-   * （逐键草稿）、error{message}（native 侧异常）。
+   * 浮窗事件循环（Promise 链）：close 后退出，浮窗下次浮现时幂等重启；
+   * 代际过期（开关切换）同样退出——若功能仍启用则自动接续新循环，避免
+   * 旧循环退出后浮窗事件无消费者。native 事件：click{id}（gen/remove/
+   * submit/cancel/close）、input{value}（逐键草稿）、error{message}
+   * （native 侧异常）。
    */
   const runEventLoop = async () => {
     if (loopRunningRef.current) return;
     loopRunningRef.current = true;
+    const myGen = loopGenRef.current;
     try {
       for (;;) {
         const ev = await waitToolbarEvent();
         if (!ev) break; // native 侧异常终止，等下次浮现重启
+        if (loopGenRef.current !== myGen) break; // 开关已切换，过期事件丢弃
         if (ev.type === "input") {
           draftRef.current = ev.value ?? "";
           continue;
         }
         if (ev.type === "error") {
-          setStatusText(ev.message ?? "浮窗内部错误");
-          setStatusError(true);
+          console.warn(
+            "[selection-toolbar] 浮窗内部错误:",
+            ev.message ?? "unknown",
+          );
           continue;
         }
         if (ev.type !== "click") continue;
@@ -308,9 +326,9 @@ export const SelectionPanel = () => {
             pushUi({ mode: "buttons" });
             break;
           case "close":
-            // 与原「关闭」语义一致：只收起，不执行 PS 命令。选区未变化时
-            // 不会自动重开——lastTextRef 仍持有当前选区文本，checkSelection
-            // 对相同文本直接跳过；选区变化后按正常逻辑重新浮现。
+            // 只收起，不执行 PS 命令。选区未变化时不会自动重开——
+            // lastTextRef 仍持有当前选区文本，checkSelection 对相同文本
+            // 直接跳过；选区变化后按正常逻辑重新浮现。
             stopPolling();
             void hideToolbar().catch(() => undefined);
             break;
@@ -318,64 +336,40 @@ export const SelectionPanel = () => {
         if (ev.id === "close") break;
       }
     } catch {
-      // addon 加载失败等：主面板手动刷新/重选区可重试
+      // addon 加载失败等：重新启用开关/重选区可重试
     } finally {
       loopRunningRef.current = false;
+      if (loopGenRef.current !== myGen && enabledRef.current) {
+        // 被新一轮 stop/start 抢占且功能仍启用：接续新循环
+        void runEventLoop();
+      }
     }
   };
 
-  // 面板挂载即自动启用监听；卸载时清理（避免重载插件后残留旧监听与浮窗）
   useEffect(() => {
+    if (!enabled) {
+      void stop();
+      return;
+    }
     void start().catch(() => undefined);
     return () => {
       void stop();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [enabled]);
 
-  return (
-    <section className="selection-panel">
-      <sp-heading size="M" className="selection-panel__title">
-        选区上下文任务栏（实验）
-      </sp-heading>
-      <p className="selection-panel__hint">
-        有选区时浮现原生任务栏（hybrid C++ 绘制：无标题栏、无闪烁、不抢焦点）。
-        撤销/取消选择不触发 select/set 事件，由 historyStateChanged + 任务栏
-        存在期间 2s 保底轮询兜底。操作结果同步到本面板。
-      </p>
-      <div className="selection-panel__row">
-        <sp-button
-          size="s"
-          variant="secondary"
-          onclick={() => (listening ? void stop() : void start())}
-        >
-          {listening ? "停用监听" : "启用监听"}
-        </sp-button>
-        <sp-button
-          size="s"
-          variant="secondary"
-          onclick={() => void checkSelection()}
-        >
-          手动刷新
-        </sp-button>
-      </div>
-      {listening && historyOk !== null && (
-        <p className="selection-panel__note">
-          historyStateChanged 监听：
-          {historyOk ? "已注册" : "不可用（该宿主不支持此事件名）"}
-        </p>
-      )}
-      {statusText && (
-        <p
-          className={
-            statusError
-              ? "selection-panel__note selection-panel__note--error"
-              : "selection-panel__note"
-          }
-        >
-          {statusText}
-        </p>
-      )}
-    </section>
-  );
+  useEffect(() => {
+    const was = prevPausedRef.current;
+    prevPausedRef.current = paused;
+    if (paused) {
+      // 主面板抓取模态开始：隐藏浮窗并清选区文本，结束后按当前选区恢复
+      stopPolling();
+      lastTextRef.current = "";
+      void hideToolbar().catch(() => undefined);
+    } else if (was !== paused) {
+      // 抑制解除：选区仍在则重新浮现（lastTextRef 已清）
+      void checkSelection();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paused]);
 };
