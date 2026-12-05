@@ -95,13 +95,6 @@ const decodeUtf8 = (bytes: Uint8Array): string => {
   return out;
 };
 
-const getSecureStorage = () => {
-  if (!storage.secureStorage) {
-    throw new Error("secureStorage 不可用（需要 Photoshop 24.2+）");
-  }
-  return storage.secureStorage;
-};
-
 // ---------- PS 2027 钥匙串崩溃规避 ----------
 
 /**
@@ -127,10 +120,25 @@ const photoshopMajor = (): number | null => {
   }
 };
 
-/** PS 2027 上返回 true：API Key 改走文件存储；其余宿主维持钥匙串现状。 */
+/**
+ * 只有「确认」主版本 < 28 的宿主才允许用钥匙串；版本读取失败 / 非 PS
+ * 宿主一律降级文件存储——fail-safe，避免检测失效时走回崩溃路径。
+ */
 const useFileApiKeyStorage = (): boolean => {
   const major = photoshopMajor();
-  return major != null && major >= KEYCHAIN_CRASH_MIN_MAJOR;
+  return major == null || major >= KEYCHAIN_CRASH_MIN_MAJOR;
+};
+
+const getSecureStorage = () => {
+  // 兜底防线：即使未来新增调用点绕过 useFileApiKeyStorage，
+  // 受影响宿主也不允许触达钥匙串
+  if (useFileApiKeyStorage()) {
+    throw new Error("PS 2027 钥匙串存在崩溃问题，已禁用 secureStorage");
+  }
+  if (!storage.secureStorage) {
+    throw new Error("secureStorage 不可用（需要 Photoshop 24.2+）");
+  }
+  return storage.secureStorage;
 };
 
 const readApiKeysFile = async (): Promise<Record<string, string>> => {
