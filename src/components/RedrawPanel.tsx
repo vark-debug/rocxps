@@ -650,15 +650,15 @@ export const RedrawPanel = () => {
       <header className="redraw-panel__header">
         <span className="redraw-panel__title">AI 局部重绘</span>
         <div className="redraw-panel__header-actions">
-          <sp-button
-            className="redraw-panel__settings-btn"
-            variant="secondary"
-            quiet
-            selected={toolbarEnabled}
-            onclick={() => setToolbarEnabled((v) => !v)}
+          <div
+            className={`redraw-panel__switch${toolbarEnabled ? " is-on" : ""}`}
+            onClick={() => setToolbarEnabled((v) => !v)}
           >
-            浮层
-          </sp-button>
+            <span className="redraw-panel__switch-track">
+              <span className="redraw-panel__switch-knob" />
+            </span>
+            <span className="redraw-panel__switch-label">浮层</span>
+          </div>
           <sp-button
             className="redraw-panel__settings-btn"
             variant="secondary"
