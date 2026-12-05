@@ -107,10 +107,15 @@ npm run ccx-uninstall  # 卸载同名的已安装插件
 - 队列落盘上限（默认 2048MB，失败/取消项按 LRU 清理）与调试诊断开关
 - 各平台专属参数（服务地址、请求体模板、Siliconed CLI 路径与计算目标、IOPaint 模型等）
 
-API Key 保存在 UXP `secureStorage`（系统加密），其余设置保存在插件数据目录的 JSON 中：
+API Key 默认保存在 UXP `secureStorage`（系统加密）；PS 2027（主版本 ≥ 28）因宿主
+钥匙串崩溃（SecItemAdd 内部 CFRelease(NULL)）降级保存在插件数据目录的
+`redraw-apikeys.json`（明文，需在 PS 2027 上重新填写一次 Key）。其余设置保存在
+插件数据目录的 JSON 中：
 
 ```
 ~/Library/Application Support/Adobe/UXP/PluginsStorage/PHSP/<版本>/Developer/com.rocxps.uxp/PluginData/
+├── redraw-settings.json       # 常规设置
+├── redraw-apikeys.json        # API Key（仅 PS 2027+）
 ├── redraw-queue.json          # 队列状态
 └── redraw-queue/<jobId>/      # 输入图、蒙版、结果、缩略图
 ```

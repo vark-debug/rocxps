@@ -1,4 +1,4 @@
-import { uxp } from "../globals";
+import { photoshop, uxp } from "../globals";
 import {
   migrateRhLegacy,
 } from "../providers/catalog";
@@ -20,7 +20,8 @@ import { DEFAULT_SETTINGS, RedrawSettings, TEMPLATE_SLOTS } from "./types";
 import { normalizeUpscaleLongSide } from "../core/upscalePlan";
 
 /**
- * API Key 存 secureStorage（加密），其余设置存 plugin data folder 的 JSON。
+ * 常规设置存 plugin data folder 的 JSON；API Key 默认存 secureStorage（加密），
+ * PS 2027（主版本 ≥ 28）因宿主钥匙串崩溃降级为同目录 JSON 文件（见下）。
  * uxp.types 对 storage 子模块的类型不完整，这里用最小结构接口直接取用。
  */
 const SETTINGS_FILE = "redraw-settings.json";
@@ -101,22 +102,94 @@ const getSecureStorage = () => {
   return storage.secureStorage;
 };
 
+// ---------- PS 2027 钥匙串崩溃规避 ----------
+
+/**
+ * PS 2027（主版本 ≥ 28）的 UXP 运行时调用 macOS SecItemAdd 时，
+ * Security.framework 内部 CFRelease(NULL) 自爆（EXC_BREAKPOINT / SIGTRAP，
+ * 进程级崩溃，try/catch 无法捕获）。受影响宿主完全不调用 secureStorage 的
+ * 任何 API（getItem 是否同样崩溃未验证，一并避开），API Key 降级存
+ * plugin data folder 的 JSON 文件；老用户钥匙串里的 Key 无法自动迁移，
+ * 需在 PS 2027 上重新填写一次。
+ */
+const KEYCHAIN_CRASH_MIN_MAJOR = 28;
+const API_KEYS_FILE = "redraw-apikeys.json";
+
+/** 非 PS 宿主 photoshop 为 {}，访问 app 抛错按未知处理。 */
+const photoshopMajor = (): number | null => {
+  try {
+    const v = (photoshop.app as { version?: unknown }).version;
+    if (typeof v !== "string") return null;
+    const major = Number.parseInt(v.split(".")[0] ?? "", 10);
+    return Number.isFinite(major) ? major : null;
+  } catch {
+    return null;
+  }
+};
+
+/** PS 2027 上返回 true：API Key 改走文件存储；其余宿主维持钥匙串现状。 */
+const useFileApiKeyStorage = (): boolean => {
+  const major = photoshopMajor();
+  return major != null && major >= KEYCHAIN_CRASH_MIN_MAJOR;
+};
+
+const readApiKeysFile = async (): Promise<Record<string, string>> => {
+  try {
+    const folder = await storage.localFileSystem.getDataFolder();
+    const file = await folder.getEntry(API_KEYS_FILE);
+    if (!file) return {};
+    const parsed: unknown = JSON.parse(await file.read());
+    if (!parsed || typeof parsed !== "object") return {};
+    const keys: Record<string, string> = {};
+    for (const [name, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === "string") keys[name] = value;
+    }
+    return keys;
+  } catch {
+    // 文件缺失 / 损坏时视为空，避免阻塞加载（与 loadSettings 容错口径一致）
+    return {};
+  }
+};
+
+const writeApiKeysFile = async (keys: Record<string, string>): Promise<void> => {
+  const folder = await storage.localFileSystem.getDataFolder();
+  const file = await folder.createFile(API_KEYS_FILE, { overwrite: true });
+  await file.write(JSON.stringify(keys, null, 2));
+};
+
 // ---------- API Key ----------
 
 export const saveApiKey = async (
   provider: ProviderId,
   key: string,
 ): Promise<void> => {
+  if (useFileApiKeyStorage()) {
+    const keys = await readApiKeysFile();
+    keys[KEY_NAMES[provider]] = key;
+    await writeApiKeysFile(keys);
+    return;
+  }
   await getSecureStorage().setItem(KEY_NAMES[provider], key);
 };
 
 export const loadApiKey = async (provider: ProviderId): Promise<string> => {
+  if (useFileApiKeyStorage()) {
+    const keys = await readApiKeysFile();
+    return keys[KEY_NAMES[provider]] ?? "";
+  }
   const data = await getSecureStorage().getItem(KEY_NAMES[provider]);
   if (!data || data.length === 0) return "";
   return decodeUtf8(data);
 };
 
 export const clearApiKey = async (provider: ProviderId): Promise<void> => {
+  if (useFileApiKeyStorage()) {
+    const keys = await readApiKeysFile();
+    if (!(KEY_NAMES[provider] in keys)) return;
+    delete keys[KEY_NAMES[provider]];
+    await writeApiKeysFile(keys);
+    return;
+  }
   await getSecureStorage().removeItem(KEY_NAMES[provider]);
 };
 
