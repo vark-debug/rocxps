@@ -363,6 +363,277 @@ export const probeUserMask = async (
   return { state: "absent" };
 };
 
+/* DEBUG placeBackMask: 只读蒙版几何探针，定位“蒙版超出画布不闭合”。 */
+export interface LayerMaskGeometryProbe {
+  sourceBounds?: {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+  };
+  width?: number;
+  height?: number;
+  sampleSize?: { width: number; height: number };
+  topRows?: Array<{
+    row: number;
+    min: number;
+    max: number;
+    values: number[];
+  }>;
+  topRowsError?: string;
+  /** 只读扫描信息：用 getLayerMask 的整画布采样，不额外读大图。 */
+  scanSampleSize?: { width: number; height: number };
+  scanNote?: string;
+  firstWhiteRow?: number | null;
+  firstWhiteCol?: number | null;
+  firstWhiteRowDoc?: number | null;
+  firstWhiteColDoc?: number | null;
+  whiteBBox?: {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+  } | null;
+  whiteBBoxDoc?: {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+  } | null;
+  whitePixels?: number;
+  totalPixels?: number;
+  whitePixelRatio?: number;
+  error?: string;
+}
+
+const scanMask = (
+  data: ArrayLike<number>,
+  width: number,
+  height: number,
+  sourceBounds: { left: number; top: number; right: number; bottom: number },
+): Pick<
+  LayerMaskGeometryProbe,
+  | "firstWhiteRow"
+  | "firstWhiteCol"
+  | "firstWhiteRowDoc"
+  | "firstWhiteColDoc"
+  | "whiteBBox"
+  | "whiteBBoxDoc"
+  | "whitePixels"
+  | "totalPixels"
+  | "whitePixelRatio"
+> => {
+  let minRow = height;
+  let maxRow = -1;
+  let minCol = width;
+  let maxCol = -1;
+  let whitePixels = 0;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (Number(data[y * width + x]) > 0) {
+        whitePixels++;
+        if (y < minRow) minRow = y;
+        if (y > maxRow) maxRow = y;
+        if (x < minCol) minCol = x;
+        if (x > maxCol) maxCol = x;
+      }
+    }
+  }
+  const totalPixels = width * height;
+  if (maxRow < 0) {
+    return {
+      firstWhiteRow: null,
+      firstWhiteCol: null,
+      firstWhiteRowDoc: null,
+      firstWhiteColDoc: null,
+      whiteBBox: null,
+      whiteBBoxDoc: null,
+      whitePixels: 0,
+      totalPixels,
+      whitePixelRatio: 0,
+    };
+  }
+  const stepX = (sourceBounds.right - sourceBounds.left) / width;
+  const stepY = (sourceBounds.bottom - sourceBounds.top) / height;
+  const toDocX = (x: number) => sourceBounds.left + x * stepX;
+  const toDocY = (y: number) => sourceBounds.top + y * stepY;
+  return {
+    firstWhiteRow: minRow,
+    firstWhiteCol: minCol,
+    firstWhiteRowDoc: toDocY(minRow),
+    firstWhiteColDoc: toDocX(minCol),
+    // right/bottom 使用 exclusive，和白区最右/最下采样像素的下一格对齐
+    whiteBBox: {
+      left: minCol,
+      top: minRow,
+      right: maxCol + 1,
+      bottom: maxRow + 1,
+    },
+    whiteBBoxDoc: {
+      left: toDocX(minCol),
+      top: toDocY(minRow),
+      right: toDocX(maxCol + 1),
+      bottom: toDocY(maxRow + 1),
+    },
+    whitePixels,
+    totalPixels,
+    whitePixelRatio: whitePixels / totalPixels,
+  };
+};
+
+export const probeLayerMaskGeometry = async (
+  docId: number,
+  layerId: number,
+): Promise<LayerMaskGeometryProbe> => {
+  const imaging = photoshop.imaging;
+  if (typeof imaging?.getLayerMask !== "function") {
+    const error = "getLayerMask 不可用";
+    try {
+      console.warn(`[placeBackMask] ${error}`);
+    } catch {
+      // console 不可用时只返回错误
+    }
+    return { error };
+  }
+  try {
+    // 只读扫描用 256×1024 整画布采样：纵向约 8.4px/行，足够定位白区起始行；
+    // 不按源图尺寸读取，避免 12908×8605 这类大文档的内存峰值。
+    const scanWidth = 256;
+    const scanHeight = 1024;
+    const full = await withTimeout(
+      imaging.getLayerMask({
+        documentID: docId,
+        layerID: layerId,
+        kind: "user",
+        targetSize: { width: scanWidth, height: scanHeight },
+      }),
+      1500,
+    );
+    const fullImageData = full?.imageData;
+    if (!fullImageData) {
+      const error = "getLayerMask 返回空 imageData";
+      try {
+        console.warn(`[placeBackMask] ${error}`);
+      } catch {
+        // 忽略
+      }
+      return { error };
+    }
+    const width = Number(fullImageData.width) || 0;
+    const height = Number(fullImageData.height) || 0;
+    const sb = full.sourceBounds;
+    let scanData: ArrayLike<number> | undefined;
+    try {
+      scanData = await fullImageData.getData({ chunky: true });
+    } catch (e) {
+      // 扫描失败只影响诊断，不影响贴回
+      try {
+        console.warn(`[placeBackMask] 整画布采样读取失败：${errText(e)}`);
+      } catch {
+        // 忽略
+      }
+    } finally {
+      try {
+        await fullImageData.dispose();
+      } catch {
+        // 槽位释放失败不影响观测
+      }
+    }
+
+    // 再按 sourceBounds 顶部 4 行取一次；高度不缩放，专门看 1px 黑缝/白边。
+    const topRows: LayerMaskGeometryProbe["topRows"] = [];
+    let topRowsError: string | undefined;
+    if (sb) {
+      const stripHeight = Math.max(1, Math.min(4, sb.bottom - sb.top));
+      const stripWidth = Math.max(1, Math.min(256, Math.round(sb.right - sb.left)));
+      try {
+        const strip = await withTimeout(
+          imaging.getLayerMask({
+            documentID: docId,
+            layerID: layerId,
+            kind: "user",
+            sourceBounds: {
+              left: sb.left,
+              top: sb.top,
+              right: sb.right,
+              bottom: sb.top + stripHeight,
+            },
+            targetSize: { width: stripWidth, height: stripHeight },
+          }),
+          1500,
+        );
+        const stripImageData = strip?.imageData;
+        if (stripImageData) {
+          try {
+            const data = await stripImageData.getData({ chunky: true });
+            const rowWidth = Number(stripImageData.width) || 0;
+            const rowHeight = Number(stripImageData.height) || 0;
+            for (let row = 0; row < rowHeight; row++) {
+              const values = Array.from(
+                data.slice(row * rowWidth, (row + 1) * rowWidth),
+                (value) => Number(value),
+              );
+              if (values.length === 0) continue;
+              topRows.push({
+                row,
+                min: Math.min(...values),
+                max: Math.max(...values),
+                values,
+              });
+            }
+          } finally {
+            try {
+              await stripImageData.dispose();
+            } catch {
+              // 槽位释放失败不影响观测
+            }
+          }
+        }
+      } catch (e) {
+        topRowsError = errText(e);
+      }
+    }
+
+    const scan =
+      scanData && sb
+        ? scanMask(scanData, width, height, {
+            left: sb.left,
+            top: sb.top,
+            right: sb.right,
+            bottom: sb.bottom,
+          })
+        : undefined;
+
+    return {
+      sourceBounds: sb
+        ? {
+            left: sb.left,
+            top: sb.top,
+            right: sb.right,
+            bottom: sb.bottom,
+          }
+        : undefined,
+      width,
+      height,
+      sampleSize: { width, height },
+      topRows,
+      topRowsError,
+      scanSampleSize: { width, height },
+      scanNote:
+        "基于 getLayerMask 整画布 256×1024 灰度采样；row/col 为采样坐标，Doc 值为按 sourceBounds 线性换算的近似值",
+      ...scan,
+    };
+  } catch (e) {
+    const error = errText(e);
+    try {
+      console.warn(`[placeBackMask] getLayerMask 读取失败：${error}`);
+    } catch {
+      // 忽略
+    }
+    return { error };
+  }
+};
+
 const collectLayerMasks = async (
   doc: Document,
   layers: readonly Layer[] | undefined,

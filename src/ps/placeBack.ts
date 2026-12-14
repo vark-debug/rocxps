@@ -32,6 +32,7 @@ import {
   ensureDiagSession,
   getCounters,
   isDiagEnabled,
+  probeLayerMaskGeometry,
   probeUserMask,
   setDiagCommand,
   snapshotDocuments,
@@ -271,6 +272,7 @@ const applyLayerMask = async (
   geometry: ReturnType<typeof computePlaceGeometry>,
   canvasWidth: number,
   canvasHeight: number,
+  padInfo?: ExpandedRegion["padInfo"],
 ): Promise<void> => {
   const imaging = photoshop.imaging;
   if (
@@ -293,6 +295,40 @@ const applyLayerMask = async (
     counters: getCounters(),
   });
 
+  // DEBUG placeBackMask: 只读几何日志，定位蒙版超出画布时不闭合。
+  const debugLayerBounds = (() => {
+    try {
+      const target = Array.from(doc.layers ?? []).find((item) => item.id === layerId);
+      if (!target) return null;
+      return {
+        left: toPx(target.bounds.left),
+        top: toPx(target.bounds.top),
+        right: toPx(target.bounds.right),
+        bottom: toPx(target.bounds.bottom),
+      };
+    } catch (e) {
+      return { error: e instanceof Error ? e.message : String(e) };
+    }
+  })();
+  diagLog("[placeBackMask] geometry", {
+    phase: "before-put",
+    docId: doc.id,
+    docName: safeDocName(doc),
+    layerId,
+    docWidth: canvasWidth,
+    docHeight: canvasHeight,
+    layerBounds: debugLayerBounds,
+    targetLeft: geometry.targetLeft,
+    targetTop: geometry.targetTop,
+    outW: geometry.outW,
+    outH: geometry.outH,
+    srcLeft: geometry.srcLeft,
+    srcTop: geometry.srcTop,
+    padInfo: padInfo ?? null,
+    maskCreationPath: plan,
+    makeCalled: plan === "make-then-put",
+  });
+
   try {
     // 建蒙版 / 选图层都是 batchPlay：执行前重新确认目标文档还在，
     // 否则 AM 会按 layer id 落到当前活动文档（不同文档 id 会重复）
@@ -310,6 +346,14 @@ const applyLayerMask = async (
         // 选中失败是尽力而为：前台文档就是活动文档，make 不会偏离目标
       }
       const makeDescriptor = makeLayerMaskDescriptor(doc.id, layerId);
+      // DEBUG placeBackMask
+      diagLog("[placeBackMask] make", {
+        phase: "make",
+        docId: doc.id,
+        layerId,
+        path: "make-then-put",
+        descriptor: makeDescriptor,
+      });
       bumpCounter("makeLayerMask", "placeBack.applyLayerMask.make", {
         docId: doc.id,
         layerId,
@@ -385,6 +429,15 @@ const applyLayerMask = async (
         replace: true,
         targetBounds: { left: 0, top: 0, width: canvasWidth, height: canvasHeight },
       });
+      // DEBUG placeBackMask
+      diagLog("[placeBackMask] putLayerMask", {
+        phase: "put",
+        documentID: doc.id,
+        layerID: layerId,
+        path: plan,
+        makeCalled: plan === "make-then-put",
+        targetBounds: { left: 0, top: 0, width: canvasWidth, height: canvasHeight },
+      });
       await imaging.putLayerMask({
         documentID: doc.id,
         layerID: layerId,
@@ -409,6 +462,29 @@ const applyLayerMask = async (
       "putLayerMask 前后差异",
       diffSnapshots("putLayerMask 之前", "putLayerMask 之后"),
     );
+
+    // DEBUG placeBackMask: 读取蒙版 sourceBounds / 整画布采样白区 / 最上面 4 行像素。
+    const maskGeometry = await probeLayerMaskGeometry(doc.id, layerId);
+    diagLog("[placeBackMask] after-put", {
+      phase: "after-put",
+      docId: doc.id,
+      layerId,
+      docWidth: canvasWidth,
+      docHeight: canvasHeight,
+      layerBounds: debugLayerBounds,
+      geometry: {
+        targetLeft: geometry.targetLeft,
+        targetTop: geometry.targetTop,
+        outW: geometry.outW,
+        outH: geometry.outH,
+        srcLeft: geometry.srcLeft,
+        srcTop: geometry.srcTop,
+      },
+      padInfo: padInfo ?? null,
+      maskCreationPath: plan,
+      makeCalled: plan === "make-then-put",
+      maskGeometry,
+    });
 
     // 回读断言：后台跳过 make 后，蒙版只能由 putLayerMask 隐式创建。
     // 确认缺失 → 抛错，由调用方删掉半成品图层并降级为像素蒙版；
@@ -759,6 +835,7 @@ export const placeBack = async (input: PlaceBackInput): Promise<PlaceBackResult>
           geometry,
           canvasWidth,
           canvasHeight,
+          expanded.padInfo,
         );
         return resultBase satisfies PlaceBackResult;
       } catch (maskError) {
