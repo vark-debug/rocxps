@@ -227,6 +227,9 @@ export const loadSettings = async (): Promise<RedrawSettings> => {
       merged.promptTemplates,
       TEMPLATE_SLOTS,
     );
+    // 固定后缀默认空字符串：旧配置缺字段 / 非字符串时回退空，已有自定义值原样保留
+    merged.promptSuffix =
+      typeof merged.promptSuffix === "string" ? merged.promptSuffix : "";
     // 队列折叠开关：旧配置缺字段 / 非布尔值一律按「展开」处理
     merged.queueCollapsed = merged.queueCollapsed === true;
     // 尺寸模式 / 固定预设做归一化：旧配置缺字段或存了非法值时回退默认

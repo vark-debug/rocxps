@@ -136,7 +136,7 @@ export const DEFAULT_SETTINGS: RedrawSettings = {
   fixedPresetId: DEFAULT_PRESET_ID,
   placeBackMode: "block",
   watermark: false,
-  promptSuffix: "保持选区外画面完全不变。",
+  promptSuffix: "",
   requestTimeoutMs: 300_000,
   autoPlaceBack: true,
   debugDiag: false,

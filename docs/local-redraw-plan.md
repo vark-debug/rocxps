@@ -181,7 +181,7 @@ Authorization: Bearer <API_KEY>
 - **超时请求绝不自动重发**（无法确认是否已计费），重试按钮交给用户。
 - seededit 分支：`size: "adaptive"`，跳过 sizeStrategy 换算。
 - API Key 存 `uxp.storage.secureStorage`；错误信息对 key 脱敏。
-- 提示词拼装：用户指令 + 可选固定后缀模板（默认「保持选区外画面完全不变」），模板可在设置中修改。
+- 提示词拼装：用户指令 + 可选固定后缀（默认空字符串，不追加），可在设置中修改。
 
 ---
 
