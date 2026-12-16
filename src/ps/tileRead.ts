@@ -97,6 +97,32 @@ export const blitTileInto = (
   }
 };
 
+/** blitTileInto 的灰度（stride=1）版本，用于蒙版分块拼接。语义与边界处理一致。 */
+export const blitGrayTileInto = (
+  dst: Uint8Array,
+  dstW: number,
+  dstH: number,
+  tile: Uint8Array,
+  tileW: number,
+  tileH: number,
+  offX: number,
+  offY: number,
+): void => {
+  if (tile.length !== tileW * tileH) {
+    throw new Error("分块像素长度与尺寸不符");
+  }
+  const dx0 = Math.max(0, offX);
+  const sx0 = dx0 - offX;
+  const copyW = Math.min(tileW - sx0, dstW - dx0);
+  if (copyW <= 0) return;
+  for (let y = 0; y < tileH; y++) {
+    const dy = y + offY;
+    if (dy < 0 || dy >= dstH) continue;
+    const from = y * tileW + sx0;
+    dst.set(tile.subarray(from, from + copyW), dy * dstW + dx0);
+  }
+};
+
 /**
  * 把画布内的 RGBA 按「边缘像素延展」扩到虚拟区域尺寸（补边模式）。
  * 与旧的解码 PNG→延展→再编码等价，但不再解码/二次编码整张巨图。
@@ -126,4 +152,49 @@ export const extendRgbaToRegion = (
     }
   }
   return out;
+};
+
+export interface SendReadGeometry {
+  /** clip（画布内区域）在送图空间的尺寸与相对 expanded 的偏移。 */
+  sendClipW: number;
+  sendClipH: number;
+  sendOffX: number;
+  sendOffY: number;
+}
+
+/**
+ * 送图空间读取几何（方案 A）：预设模式下，expanded 与送图尺寸同比例（canvas
+ * 裁剪时可能略有偏差），把 clip 按 sendW/expandedW 换算到送图空间，供
+ * targetSize 直读与送图空间补边使用。
+ *
+ * 仅「需要缩小」时启用（expanded 任一边 > 送图尺寸）；放大小选区沿用原生读 +
+ * 本地 resize，避免宿主上采样引入新的画质变量。边缘贴合：clip 触到 expanded
+ * 右/下边缘时，送图空间 clip 也强制触边（消除 round 误差，保证
+ * sendOff + sendClip == send，补边延展不留 1px 残缝）。
+ * 几何无法换算时返回 null，调用方回退原生路径。
+ */
+export const computeSendReadGeometry = (
+  expandedW: number,
+  expandedH: number,
+  clipW: number,
+  clipH: number,
+  offX: number,
+  offY: number,
+  sendW: number,
+  sendH: number,
+): SendReadGeometry | null => {
+  if (expandedW <= sendW && expandedH <= sendH) return null;
+  if (expandedW < 1 || expandedH < 1 || sendW < 1 || sendH < 1) return null;
+  const sendOffX = Math.round((offX * sendW) / expandedW);
+  const sendOffY = Math.round((offY * sendH) / expandedH);
+  let sendClipW = Math.round((clipW * sendW) / expandedW);
+  let sendClipH = Math.round((clipH * sendH) / expandedH);
+  // clip.left = expanded.left 时 offX 恒为 0（clip 是 expanded 与画布的交集），
+  // 这里只处理右/下边缘贴合；左/上边缘 round 误差不影响贴合性。
+  if (offX + clipW >= expandedW) sendClipW = sendW - sendOffX;
+  if (offY + clipH >= expandedH) sendClipH = sendH - sendOffY;
+  if (sendClipW <= 0 || sendClipH <= 0) return null;
+  if (sendOffX < 0 || sendOffY < 0) return null;
+  if (sendOffX + sendClipW > sendW || sendOffY + sendClipH > sendH) return null;
+  return { sendClipW, sendClipH, sendOffX, sendOffY };
 };

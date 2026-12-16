@@ -23,10 +23,13 @@ import { uint8ToBase64 } from "./base64";
 import { resizeGray, resizeRgba } from "./resize";
 import {
   MAX_TILE_PIXELS,
+  blitGrayTileInto,
   blitTileInto,
+  computeSendReadGeometry,
   extendRgbaToRegion,
   planTiles,
   toRgba,
+  type SendReadGeometry,
 } from "./tileRead";
 import { convertRgbaProPhotoToSrgb } from "./colorConvert";
 import { intersectRect, type PadAmounts } from "./geometry";
@@ -740,70 +743,213 @@ const readRegionRgbaTiled = async (
   return dst;
 };
 
+/**
+ * 单次 targetSize 直读（方案 A 核心路径）：让 PS 侧把请求区缩放到送图尺寸后
+ * 返回，替代「全分辨率分块读 + 本地 Lanczos 缩放」。8000² 级选区实测
+ * 64 次宿主往返 ~10s + 本地缩放 ~5.7s，直读预期合并为 1 次往返。
+ *
+ * 任意异常/几何不符都返回 null，调用方回退既有分块读路径（最坏等于现状）：
+ * - 返回尺寸与 targetSize 不符（宿主缩放行为差异）；
+ * - sourceBounds（金字塔层级坐标系）换算回原生坐标后与请求区不一致——
+ *   两个调用方（合成直读 / 临时文档整读）读的都是"整块区域"，不应触发
+ *   sourceBounds 收紧；一旦出现说明 trim×targetSize 交互未按文档预期，
+ *   宁可回退也不做未经探针验证的缩放偏移落位；
+ * - requireOpaque 扫描发现透明（与分块读同语义，上层走路径 B）。
+ */
+const readRegionRgbaScaled = async (
+  docId: number,
+  bounds: Rect,
+  targetW: number,
+  targetH: number,
+  options: TileReadOptions,
+  requireOpaque: boolean,
+): Promise<Uint8Array | null> => {
+  const imaging = photoshop.imaging;
+  if (!imaging?.getPixels) return null;
+  if (targetW < 1 || targetH < 1) return null;
+
+  const { sourceProfile, ...getPixelsOptions } = options;
+  const sourceBounds = {
+    left: bounds.left,
+    top: bounds.top,
+    right: bounds.right,
+    bottom: bounds.bottom,
+  };
+  const t0 = Date.now();
+  let pixels;
+  try {
+    // 16 位文档跳过注定失败的转换读（与分块读的 fallbackOnly 同策略）
+    pixels =
+      options.skipConversionRead === true
+        ? null
+        : await imaging.getPixels({
+            documentID: docId,
+            sourceBounds,
+            targetSize: { width: targetW, height: targetH },
+            ...getPixelsOptions,
+          });
+  } catch (e) {
+    diagKey("targetSize 转换读失败", { docId, error: errText(e) });
+    pixels = null;
+  }
+  if (!pixels) {
+    try {
+      // 原生位深回退：保留 layerID，只丢位深/色彩转换（与分块读同语义）
+      pixels = await imaging.getPixels({
+        documentID: docId,
+        ...(getPixelsOptions.layerID
+          ? { layerID: getPixelsOptions.layerID }
+          : {}),
+        sourceBounds,
+        targetSize: { width: targetW, height: targetH },
+      });
+    } catch (e) {
+      diagKey("targetSize 直读失败", { docId, error: errText(e) });
+      return null;
+    }
+  }
+
+  const img = pixels.imageData;
+  try {
+    if (img.width !== targetW || img.height !== targetH) {
+      diagKey("targetSize 回退：返回尺寸不符", {
+        docId,
+        requested: { targetW, targetH },
+        returned: { width: img.width, height: img.height },
+      });
+      return null;
+    }
+    // sourceBounds 相对金字塔层级（level），原生坐标 = 层级坐标 × 2^level。
+    // 允许 ±scale 像素的层级取整误差，超出即视为几何不可信。
+    const level =
+      typeof pixels.level === "number" && pixels.level > 0 ? pixels.level : 0;
+    const scale = 2 ** level;
+    const sb = pixels.sourceBounds;
+    const offTolerance = scale;
+    if (
+      Math.abs(sb.left * scale - bounds.left) > offTolerance ||
+      Math.abs(sb.top * scale - bounds.top) > offTolerance ||
+      Math.abs(sb.right * scale - bounds.right) > offTolerance ||
+      Math.abs(sb.bottom * scale - bounds.bottom) > offTolerance
+    ) {
+      diagKey("targetSize 回退：sourceBounds 与请求区不符", {
+        docId,
+        level,
+        sourceBounds: { ...sb },
+        bounds: { ...bounds },
+      });
+      return null;
+    }
+    const raw = await img.getData({
+      chunky: true,
+      ...(img.componentSize === 16 ? { fullRange: false } : {}),
+    });
+    const data8 = normalizeToDepth8(raw, img.componentSize);
+    const rgba = toRgba(data8, img.width, img.height);
+    if (!rgba) {
+      diagKey("targetSize 回退：通道数不符", {
+        docId,
+        components: data8.length / (targetW * targetH),
+      });
+      return null;
+    }
+    if (requireOpaque) {
+      for (let i = 3; i < rgba.length; i += 4) {
+        if (rgba[i] < 255) {
+          diagKey("targetSize 直读含透明，转路径 B", { docId });
+          return null;
+        }
+      }
+    }
+    diagKey("targetSize 直读完成", {
+      docId,
+      level,
+      size: { width: targetW, height: targetH },
+      ms: Date.now() - t0,
+    });
+    return rgba;
+  } finally {
+    img.dispose();
+  }
+};
+
 /** 蒙版捕获：必须在改动选区之前调用；内部复制数据后立即 dispose 释放 imageData 槽位。 */
 const captureMask = async (doc: Document, bounds: Rect): Promise<MaskData> => {
   if (!photoshop.imaging?.getSelection) {
     throw new Error("imaging.getSelection 不可用（需要 Photoshop 24.4+）");
   }
-  const maskResult = await photoshop.imaging.getSelection({
-    documentID: doc.id,
-    sourceBounds: {
-      left: bounds.left,
-      top: bounds.top,
-      right: bounds.right,
-      bottom: bounds.bottom,
-    },
-  });
-  const img = maskResult.imageData;
-  try {
-    const sb = maskResult.sourceBounds;
-    // getSelection 的返回区可能与请求区不符（个别宿主越出请求边界）：
-    // 夹回请求区内，保证 offX/offY 非负、padToSize 不越界写入。
-    const src = intersectRect(sb, bounds);
-    const srcW = src.right - src.left;
-    const srcH = src.bottom - src.top;
-    const dstW = bounds.right - bounds.left;
-    const dstH = bounds.bottom - bounds.top;
-    const offX = src.left - bounds.left;
-    const offY = src.top - bounds.top;
-    // DEBUG captureMask: 记录请求区与实际返回区（含夹取后），重点看 offY 是否为负。
-    diagLog("[captureMask] getSelection", {
-      stage: "getSelection",
-      docId: doc.id,
-      requestedBounds: { ...bounds },
-      sourceBounds: { ...sb },
-      clampedSource: { ...src },
-      srcW,
-      srcH,
-      dstW,
-      dstH,
-      offX,
-      offY,
-      padToSize: srcW !== dstW || srcH !== dstH,
-    });
-    if (srcW <= 0 || srcH <= 0) {
-      // 无交集：返回全黑蒙版（无选区落在请求区内）
-      diagLog("[captureMask] getSelection-empty", {
-        stage: "getSelection-empty",
-        docId: doc.id,
-        sourceBounds: { ...sb },
-        requestedBounds: { ...bounds },
+  const dstW = bounds.right - bounds.left;
+  const dstH = bounds.bottom - bounds.top;
+  const data = new Uint8Array(dstW * dstH);
+  const tiles = planTiles(bounds, MAX_TILE_PIXELS);
+  const t0 = Date.now();
+  let emptyTiles = 0;
+  let emptyByError = 0;
+  for (const tile of tiles) {
+    // getSelection 对「不含选区数据的 sourceBounds」直接抛 Invalid Source
+    // Bounds：整块读时请求区恒包含选区、从不触发；分块后选区外/补边区的
+    // 瓦片会触发（clip 恒在画布内，几何本身合法）。该区域本就无选区 =
+    // 蒙版 0，与旧整块读的零填充同语义；其余错误原样抛出，不让捕获静默劣化。
+    const maskResult = await photoshop.imaging
+      .getSelection({
+        documentID: doc.id,
+        sourceBounds: {
+          left: tile.left,
+          top: tile.top,
+          right: tile.right,
+          bottom: tile.bottom,
+        },
+      })
+      .catch((e: unknown) => {
+        if (!/invalid source bounds/i.test(errText(e))) throw e;
+        emptyTiles++;
+        emptyByError++;
+        return null;
       });
-      return { width: dstW, height: dstH, data: new Uint8Array(dstW * dstH) };
+    if (!maskResult) continue;
+    const img = maskResult.imageData;
+    try {
+      const sb = maskResult.sourceBounds;
+      // getSelection 的返回区可能与请求区不符（个别宿主越出请求边界）：
+      // 夹回请求区与瓦片的交集，保证落位偏移非负且不越界写入。
+      const src = intersectRect(sb, tile);
+      const srcW = src.right - src.left;
+      const srcH = src.bottom - src.top;
+      if (srcW <= 0 || srcH <= 0) {
+        // 该瓦片无选区数据：保持 0（原整块读在无交集时返回全黑蒙版，同语义）
+        emptyTiles++;
+        continue;
+      }
+      const normalized = normalizeTo8(
+        await img.getData({ chunky: true }),
+        img.componentSize,
+        srcW * srcH,
+      );
+      blitGrayTileInto(
+        data,
+        dstW,
+        dstH,
+        normalized,
+        srcW,
+        srcH,
+        src.left - bounds.left,
+        src.top - bounds.top,
+      );
+    } finally {
+      img.dispose();
     }
-    const normalized = normalizeTo8(
-      await img.getData({ chunky: true }),
-      img.componentSize,
-      srcW * srcH,
-    );
-    const data =
-      srcW !== dstW || srcH !== dstH
-        ? padToSize(normalized, srcW, srcH, dstW, dstH, offX, offY, 1)
-        : normalized;
-    return { width: dstW, height: dstH, data };
-  } finally {
-    img.dispose();
   }
+  if (emptyByError > 0) {
+    diagKey("蒙版瓦片无选区数据跳过", { count: emptyByError });
+  }
+  diagKey("蒙版分块读取完成", {
+    docId: doc.id,
+    tiles: tiles.length,
+    emptyTiles,
+    size: { width: dstW, height: dstH },
+    ms: Date.now() - t0,
+  });
+  return { width: dstW, height: dstH, data };
 };
 
 /** 位深 / 宽色域归一化参数：图层读数、文档合成读数共用（非 RGB 返回 null）。 */
@@ -873,14 +1019,22 @@ export const readDocumentRgba = async (
   return readRegionRgbaTiled(doc.id, bounds, options, false);
 };
 
+/** 路径直读结果：scaled=true 表示已按送图尺寸直读（调用方跳过本地缩放）。 */
+interface DirectRead {
+  pixels: Uint8Array;
+  scaled: boolean;
+}
+
 /**
  * 路径 A：直接 imaging.getPixels 读取文档合成像素（零宿主命令）。
  * 全不透明 → 返回整块 RGBA；含透明像素 / 非 RGB / 读取异常 → null（走路径 B）。
+ * sendGeo 非空时先尝试 targetSize 单次直读（方案 A），任意异常回退分块读。
  */
 const readMergedPixelsDirect = async (
   doc: Document,
   bounds: Rect,
-): Promise<Uint8Array | null> => {
+  sendGeo: SendReadGeometry | null,
+): Promise<DirectRead | null> => {
   const imaging = photoshop.imaging;
   if (!imaging?.getPixels) return null;
 
@@ -888,8 +1042,26 @@ const readMergedPixelsDirect = async (
   // 16/32 位强制转 8 位读取；宽色域强制 sRGB（对齐参考项目）
   const options = pixelReadOptions(doc);
   if (!options) return null;
+  if (sendGeo) {
+    diagKey("路径A targetSize 直读", {
+      docId: doc.id,
+      bounds,
+      sendGeo,
+    });
+    const scaled = await readRegionRgbaScaled(
+      doc.id,
+      bounds,
+      sendGeo.sendClipW,
+      sendGeo.sendClipH,
+      options,
+      true,
+    );
+    if (scaled) return { pixels: scaled, scaled: true };
+    diagKey("路径A 回退分块读", { docId: doc.id });
+  }
   diagKey("路径A直读开始", { docId: doc.id, bounds, options });
-  return readRegionRgbaTiled(doc.id, bounds, options, true);
+  const native = await readRegionRgbaTiled(doc.id, bounds, options, true);
+  return native ? { pixels: native, scaled: false } : null;
 };
 
 /**
@@ -910,7 +1082,8 @@ const captureRgbaViaTempDoc = async (
       commit?: boolean,
     ) => Promise<void>;
   },
-): Promise<Uint8Array> => {
+  sendGeo: SendReadGeometry | null,
+): Promise<DirectRead> => {
   // 拷贝目标必须在创建技术层之前捕获：技术层创建后位于最上层，
   // 会成为活动层，导致 copy(true) 的合并结果只含技术层像素（参考项目 L696）。
   // copy(true) 实际拷贝全部可见图层合成，载体图层是谁不影响内容。
@@ -1088,10 +1261,28 @@ const captureRgbaViaTempDoc = async (
         await step("平移图层", () => layer.translate(-left, -top));
       }
     }
-    // 5) 分块读取合成像素为整块 RGBA（本地 PNG 编码在调用方统一执行）
+    // 5) 读取合成像素为整块 RGBA（本地 PNG 编码在调用方统一执行）
     //    （encodeImageData 仅 JPEG 丢 alpha；文件系统在当前宿主被权限剥离）
+    //    sendGeo 非空时先试 targetSize 单次直读：临时文档合成整块缩放返回，
+    //    替代全分辨率分块读 + 本地 Lanczos（实测路径 B 两项合计 ~13s）。
+    //    临时文档恒为 8 位 RGB（depth:8），无转换读失败回退分支。
     const w = toPx(tmp.width);
     const h = toPx(tmp.height);
+    if (sendGeo) {
+      const scaled = await readRegionRgbaScaled(
+        tmp.id,
+        { left: 0, top: 0, right: w, bottom: h },
+        sendGeo.sendClipW,
+        sendGeo.sendClipH,
+        { componentSize: 8 },
+        false,
+      );
+      if (scaled) {
+        diagKey("路径B targetSize 直读完成", { tmpId: tmp.id, sendGeo });
+        return { pixels: scaled, scaled: true };
+      }
+      diagKey("路径B 回退分块读", { tmpId: tmp.id });
+    }
     const rgba = await readRegionRgbaTiled(
       tmp.id,
       { left: 0, top: 0, right: w, bottom: h },
@@ -1099,7 +1290,7 @@ const captureRgbaViaTempDoc = async (
       false,
     );
     if (!rgba) throw new Error("临时文档像素格式异常");
-    return rgba;
+    return { pixels: rgba, scaled: false };
   } finally {
     try {
       tmp.closeWithoutSaving();
@@ -1353,12 +1544,45 @@ export const captureSelection = async (
       // 3. 蒙版捕获（必须在改动选区之前；dispose 已在内部完成，释放槽位后再读像素）
       let mask = await step("读取蒙版", () => captureMask(doc, clip));
 
+      // 3.1 送图空间几何（方案 A）：预设模式且需要缩小时，像素读取直接按
+      //     送图尺寸让 PS 缩放返回，省掉全分辨率分块读 + 本地 Lanczos
+      //     （实测路径 B 17.5s：分块读 7.7s、缩放 5.7s、补边 1.5s）。
+      //     sendGeo=null 时走既有原生读路径（custom / 小选区放大 / 几何异常）。
+      const sendWidth = preset ? preset.width : expanded.width;
+      const sendHeight = preset ? preset.height : expanded.height;
+      const sendGeo = preset
+        ? computeSendReadGeometry(
+            expanded.width,
+            expanded.height,
+            clip.right - clip.left,
+            clip.bottom - clip.top,
+            offX,
+            offY,
+            sendWidth,
+            sendHeight,
+          )
+        : null;
+      if (sendGeo) {
+        diagKey("送图空间直读几何", {
+          sendGeo,
+          clip: { ...clip },
+          expandedSize: { width: expanded.width, height: expanded.height },
+        });
+      }
+
       // 4. 像素捕获：路径 A（零命令直读）优先；异常/透明/非 RGB → 路径 B（DOM 临时文档）
       let pixels: Uint8Array | null = null;
+      let scaledRead = false;
       let directError: string | null = null;
       let capturePath: "A" | "B" = "A";
       try {
-        pixels = await step("路径A直读", () => readMergedPixelsDirect(doc, clip));
+        const direct = await step("路径A直读", () =>
+          readMergedPixelsDirect(doc, clip, sendGeo),
+        );
+        if (direct) {
+          pixels = direct.pixels;
+          scaledRead = direct.scaled;
+        }
       } catch (e) {
         directError = e instanceof Error ? e.message : String(e);
         diagKey("直读失败", { error: directError });
@@ -1373,9 +1597,16 @@ export const captureSelection = async (
       if (pixels === null) {
         capturePath = "B";
         try {
-          pixels = await step("路径B临时文档", () =>
-            captureRgbaViaTempDoc(doc, clip, executionContext.hostControl),
+          const viaTemp = await step("路径B临时文档", () =>
+            captureRgbaViaTempDoc(
+              doc,
+              clip,
+              executionContext.hostControl,
+              sendGeo,
+            ),
           );
+          pixels = viaTemp.pixels;
+          scaledRead = viaTemp.scaled;
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
           diagKey("路径B失败", { error: msg, directError });
@@ -1398,15 +1629,30 @@ export const captureSelection = async (
           offX,
           offY,
         );
-        pixels = extendRgbaToRegion(
-          pixels,
-          clip.right - clip.left,
-          clip.bottom - clip.top,
-          expanded.width,
-          expanded.height,
-          offX,
-          offY,
-        );
+        if (scaledRead && sendGeo) {
+          // 像素已是送图空间 clip 尺寸：在送图空间补边（1344×768 级，毫秒级）。
+          // 几何一致性：sendGeo 由 computeSendReadGeometry 边缘贴合生成，
+          // sendOff + sendClip == send，无残缝。
+          pixels = extendRgbaToRegion(
+            pixels,
+            sendGeo.sendClipW,
+            sendGeo.sendClipH,
+            sendWidth,
+            sendHeight,
+            sendGeo.sendOffX,
+            sendGeo.sendOffY,
+          );
+        } else {
+          pixels = extendRgbaToRegion(
+            pixels,
+            clip.right - clip.left,
+            clip.bottom - clip.top,
+            expanded.width,
+            expanded.height,
+            offX,
+            offY,
+          );
+        }
         diagKey("阶段耗时", { name: "补边延展", ms: Date.now() - extendT0 });
       }
       // 5.1 短边自动补全：把补出来的两条短边带写进蒙版白区，
@@ -1417,14 +1663,17 @@ export const captureSelection = async (
       }
       // 6. 送图尺寸：预设模式缩放到预设精确宽高；custom 沿用扩展区域尺寸。
       //    mask 保持原生尺寸（贴回按它裁剪/合成），sendMask 与送图同几何。
-      const sendWidth = preset ? preset.width : expanded.width;
-      const sendHeight = preset ? preset.height : expanded.height;
+      //    targetSize 直读（scaledRead）时像素已是送图尺寸，跳过本地缩放；
+      //    蒙版仍从原生 mask 缩放——pad 白带 / maskAutoPad 条带写在原生 mask
+      //    上，选区直读不含这些后写条带，故不能改用蒙版直读。
       let sendPixels = pixels;
       let sendMask: MaskData = mask;
       if (preset) {
         // 运行时兜底：只要走预设路径，送出尺寸必须严格等于预设尺寸
         assertPresetSendSize(sendWidth, sendHeight, preset);
-        if (expanded.width !== sendWidth || expanded.height !== sendHeight) {
+        const needScale =
+          expanded.width !== sendWidth || expanded.height !== sendHeight;
+        if (!scaledRead && needScale) {
           sendPixels = await step("缩放到预设尺寸", () =>
             resizeRgba(
               pixels,
@@ -1437,6 +1686,8 @@ export const captureSelection = async (
               capturePath === "A",
             ),
           );
+        }
+        if (needScale) {
           sendMask = {
             width: sendWidth,
             height: sendHeight,
@@ -1477,6 +1728,7 @@ export const captureSelection = async (
       diagKey("捕获完成", {
         totalMs: Date.now() - captureT0,
         path: capturePath,
+        readMode: scaledRead ? "targetSize" : "tiled",
         sendWidth,
         sendHeight,
         pngBase64Length: pngBase64.length,

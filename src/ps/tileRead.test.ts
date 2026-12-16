@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 
 import {
   MAX_TILE_PIXELS,
+  blitGrayTileInto,
   blitTileInto,
+  computeSendReadGeometry,
   extendRgbaToRegion,
   planTiles,
   toRgba,
@@ -213,5 +215,121 @@ describe("extendRgbaToRegion", () => {
     const src = makeRgba(3, 2);
     const out = extendRgbaToRegion(src, 3, 2, 3, 2, 0, 0);
     assert.deepEqual(out, src);
+  });
+});
+
+describe("blitGrayTileInto", () => {
+  /** 生成灰度像素：值由坐标决定，便于校验落位。 */
+  const makeGray = (w: number, h: number, ox = 0, oy = 0): Uint8Array => {
+    const out = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        out[y * w + x] = (x + ox) * 3 + (y + oy) * 7 + 1;
+      }
+    }
+    return out;
+  };
+
+  it("按偏移拼接，未覆盖区域保持 0", () => {
+    const tile = makeGray(2, 2);
+    const dst = new Uint8Array(4 * 4);
+    blitGrayTileInto(dst, 4, 4, tile, 2, 2, 1, 2);
+    assert.equal(dst[2 * 4 + 1], tile[0]);
+    assert.equal(dst[3 * 4 + 2], tile[1 * 2 + 1]);
+    assert.equal(dst[0], 0); // 未覆盖
+    assert.equal(dst[1], 0);
+  });
+
+  it("蒙版分块整读等价：逐块拼接与整图逐字节一致", () => {
+    const w = 500;
+    const h = 400;
+    const full = makeGray(w, h);
+    const dst = new Uint8Array(w * h);
+    // 模拟 captureMask：每块单独 getSelection → 实际返回区可能被收紧（这里
+    // 模拟左/上各缺一列的行为由偏移落位吸收）
+    for (const t of planTiles({ left: 0, top: 0, right: w, bottom: h }, 30_000)) {
+      const tw = t.right - t.left;
+      const th = t.bottom - t.top;
+      const tile = new Uint8Array(tw * th);
+      for (let y = 0; y < th; y++) {
+        const from = (t.top + y) * w + t.left;
+        tile.set(full.subarray(from, from + tw), y * tw);
+      }
+      blitGrayTileInto(dst, w, h, tile, tw, th, t.left, t.top);
+    }
+    assert.deepEqual(dst, full);
+  });
+
+  it("返回区收紧（左上被裁）时按偏移落位", () => {
+    const tile = makeGray(2, 2, 1, 1); // 内容对应原图 (1,1) 起
+    const dst = new Uint8Array(4 * 4);
+    blitGrayTileInto(dst, 4, 4, tile, 2, 2, 1, 1);
+    assert.equal(dst[1 * 4 + 1], tile[0]);
+  });
+
+  it("负偏移与右侧溢出自动裁剪", () => {
+    const tile = makeGray(4, 2);
+    const dst = new Uint8Array(3 * 2);
+    blitGrayTileInto(dst, 3, 2, tile, 4, 2, -1, 0);
+    assert.equal(dst[0], tile[1]);
+    const dst2 = new Uint8Array(3 * 2);
+    blitGrayTileInto(dst2, 3, 2, tile, 4, 2, 2, 0);
+    assert.equal(dst2[2], tile[0]);
+  });
+
+  it("行偏移越界整块跳过；长度不符抛错", () => {
+    const tile = makeGray(2, 2);
+    const dst = new Uint8Array(2 * 2);
+    blitGrayTileInto(dst, 2, 2, tile, 2, 2, 0, 5);
+    assert.deepEqual(Array.from(dst), [0, 0, 0, 0]);
+    assert.throws(() => blitGrayTileInto(new Uint8Array(4), 2, 2, new Uint8Array(3), 2, 2, 0, 0));
+  });
+});
+
+describe("computeSendReadGeometry", () => {
+  it("无补边（clip==expanded）时整幅直读：偏移 0、尺寸=送图尺寸", () => {
+    const g = computeSendReadGeometry(8000, 4500, 8000, 4500, 0, 0, 1344, 768);
+    assert.deepEqual(g, { sendClipW: 1344, sendClipH: 768, sendOffX: 0, sendOffY: 0 });
+  });
+
+  it("有补边时按比例换算并右/下边缘贴合", () => {
+    // expanded 8800×4950（画布 8000×4500 右/下各补 800/450），clip 占左上
+    // 8000×4500：offX=offY=0，scale = 1344/8800
+    const g = computeSendReadGeometry(8800, 4950, 8000, 4500, 0, 0, 1344, 768);
+    assert.ok(g);
+    // clip 不触右/下边缘 → 无贴合修正，纯 round
+    assert.equal(g.sendOffX, 0);
+    assert.equal(g.sendOffY, 0);
+    assert.equal(g.sendClipW, Math.round((8000 * 1344) / 8800));
+    assert.equal(g.sendClipH, Math.round((4500 * 768) / 4950));
+    assert.ok(g.sendClipW + g.sendOffX <= 1344);
+  });
+
+  it("clip 触到 expanded 右/下边缘时强制贴合（消除 round 残缝）", () => {
+    // expanded 8800×4500，clip 从 x=800 到右缘（8000 宽）：offX=800, clipW=8000
+    const g = computeSendReadGeometry(8800, 4500, 8000, 4500, 800, 0, 1344, 768);
+    assert.ok(g);
+    assert.equal(g.sendOffX + g.sendClipW, 1344, "右缘贴合");
+    assert.equal(g.sendOffY, 0);
+    assert.equal(g.sendClipH, 768, "下缘贴合");
+  });
+
+  it("内部区域换算与 sum 不越界", () => {
+    const g = computeSendReadGeometry(12000, 12000, 4000, 4000, 3000, 5000, 1024, 1024);
+    assert.ok(g);
+    assert.equal(g.sendOffX, Math.round((3000 * 1024) / 12000));
+    assert.equal(g.sendClipW, Math.round((4000 * 1024) / 12000));
+    assert.ok(g.sendOffX + g.sendClipW <= 1024);
+    assert.ok(g.sendOffY + g.sendClipH <= 1024);
+  });
+
+  it("放大场景（expanded 不大于送图尺寸）返回 null", () => {
+    assert.equal(computeSendReadGeometry(800, 600, 800, 600, 0, 0, 1344, 768), null);
+    assert.equal(computeSendReadGeometry(1344, 768, 1000, 700, 10, 10, 1344, 768), null);
+  });
+
+  it("非法几何返回 null", () => {
+    assert.equal(computeSendReadGeometry(0, 100, 10, 10, 0, 0, 100, 100), null);
+    assert.equal(computeSendReadGeometry(100, 100, 10, 10, 0, 0, 0, 100), null);
   });
 });
