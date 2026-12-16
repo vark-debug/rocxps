@@ -88,8 +88,17 @@ describe("expandRectToAspect（预设路径）", () => {
 
   it("非法参数抛错", () => {
     assert.throws(() => expandRectToAspect(rect(0, 0, 0, 10), 100, 100, 896, 1152));
-    assert.throws(() => expandRectToAspect(rect(0, 0, 200, 10), 100, 100, 896, 1152));
+    assert.throws(() => expandRectToAspect(rect(200, 0, 300, 10), 100, 100, 896, 1152));
     assert.throws(() => expandRectToAspect(rect(0, 0, 10, 10), 100, 100, 0, 1152));
+  });
+
+  it("越出画布：夹到画布内交集再扩展（补边模式）", () => {
+    // 200 宽选区超出画布：夹成 100x10 后比例 10 > 0.778 → 扩高 129 > 100 → 上下补边
+    const out = expandRectToAspect(rect(0, 0, 200, 10), 100, 100, 896, 1152);
+    assert.ok(out.padInfo, "夹取后扩高超出画布，应进入补边模式");
+    assert.ok(contains(out.bounds, rect(0, 0, 100, 10)), "必须包含夹取后的选区");
+    assert.equal(out.bounds.left, 0);
+    assert.equal(out.bounds.right, 100);
   });
 });
 

@@ -1,4 +1,5 @@
 import type { Rect, ExpandedRegion } from "../ps/types";
+import type { CaptureResult } from "../ps/capture";
 import type {
   ComputeTargetInfo,
   ProviderId,
@@ -63,6 +64,9 @@ export interface QueueJob {
   originalBounds: Rect;
   expanded: ExpandedRegion;
   captureRect: Rect;
+  /** Siliconed 短边自动补全元数据（含补全后选区范围 effectiveBounds）；
+   *  贴回时用于把蒙版中的补边条带清零。旧队列条目缺省 → 贴回不清零（旧行为）。 */
+  maskAutoPad?: CaptureResult["maskAutoPad"];
   sizeMode: SizeMode;
   /** 命中的尺寸预设 id；custom 模式为空。 */
   presetId?: string | null;

@@ -7,6 +7,14 @@ type ExpandDebug = (event: Record<string, unknown>) => void;
 /** Siliconed 取景外扩系数：以选区中心等比放大，只扩不缩（仅 Siliconed 使用）。 */
 export const SILICONED_SELECTION_EXPAND = 1.4;
 
+/** 两矩形交集（右/下开区间）；不相交时 right ≤ left 或 bottom ≤ top。 */
+export const intersectRect = (a: Rect, b: Rect): Rect => ({
+  left: Math.max(a.left, b.left),
+  top: Math.max(a.top, b.top),
+  right: Math.min(a.right, b.right),
+  bottom: Math.min(a.bottom, b.bottom),
+});
+
 /** 以选区中心等比放大的基础尺寸；系数 1 时保持原尺寸。 */
 const growSelection = (
   selW: number,
@@ -28,6 +36,8 @@ const growSelection = (
  * 越界时在画布内整体平移；画布放不下 align 倍数时进入补边模式：
  * 虚拟区域以画布居中（该轴画布必小于虚拟区域），padInfo 记录画布在虚拟图中的
  * 四边偏移，导出时补边、贴回时裁边。
+ * 选区越出画布时（官方 Selection.bounds 允许），先夹到画布内交集再扩展；
+ * 交集为空才报「选区不在画布内」。
  */
 export const expandRectToMultiple = (
   sel: Rect,
@@ -37,33 +47,38 @@ export const expandRectToMultiple = (
   expandFactor: number = 1,
   debug?: ExpandDebug,
 ): ExpandedRegion => {
-  const selW = sel.right - sel.left;
-  const selH = sel.bottom - sel.top;
   debug?.({
     fn: "expandRectToMultiple",
     stage: "entry",
     sel: { ...sel },
     canvasW,
     canvasH,
-    selW,
-    selH,
+    selW: sel.right - sel.left,
+    selH: sel.bottom - sel.top,
     expandFactor,
-    overflowBranch: selW > canvasW || selH > canvasH,
+    overflowBranch: sel.right - sel.left > canvasW || sel.bottom - sel.top > canvasH,
   });
-  if (selW <= 0 || selH <= 0) {
+  if (sel.right - sel.left <= 0 || sel.bottom - sel.top <= 0) {
     throw new Error("选区为空");
   }
-  if (selW > canvasW || selH > canvasH) {
-    debug?.({
-      fn: "expandRectToMultiple",
-      stage: "throw-overflow",
-      sel: { ...sel },
-      canvasW,
-      canvasH,
-      selW,
-      selH,
-    });
-    throw new Error("选区超出画布范围");
+  // capture 侧已把选区夹到画布内，这里兜底其他调用方（防御性夹取）。
+  const clipped = intersectRect(sel, {
+    left: 0,
+    top: 0,
+    right: canvasW,
+    bottom: canvasH,
+  });
+  const selW = clipped.right - clipped.left;
+  const selH = clipped.bottom - clipped.top;
+  debug?.({
+    fn: "expandRectToMultiple",
+    stage: "clipped-to-canvas",
+    clipped: { ...clipped },
+    selW,
+    selH,
+  });
+  if (selW <= 0 || selH <= 0) {
+    throw new Error("选区不在画布内");
   }
 
   // 1. 先按系数以中心等比外扩，再向上取整到 align 的倍数（只扩不缩）
@@ -74,8 +89,8 @@ export const expandRectToMultiple = (
   const dy = h - selH;
 
   // 2. 居中分配外扩量
-  let left = sel.left - Math.floor(dx / 2);
-  let top = sel.top - Math.floor(dy / 2);
+  let left = clipped.left - Math.floor(dx / 2);
+  let top = clipped.top - Math.floor(dy / 2);
   let right = left + w;
   let bottom = top + h;
 
@@ -101,8 +116,8 @@ export const expandRectToMultiple = (
     fn: "expandRectToMultiple",
     stage: "after-canvas-shift",
     bounds: { left, top, right, bottom },
-    deltaX: left - (sel.left - Math.floor(dx / 2)),
-    deltaY: top - (sel.top - Math.floor(dy / 2)),
+    deltaX: left - (clipped.left - Math.floor(dx / 2)),
+    deltaY: top - (clipped.top - Math.floor(dy / 2)),
   });
 
   let padLeft = 0;
@@ -159,6 +174,8 @@ export const expandRectToMultiple = (
  * - 扩展后越出画布时整体平移回画布内（不裁掉用户选中内容），平移量导致
  *   左右/上下 pad 不对称；
  * - 画布该轴装不下扩展尺寸时与旧逻辑一致，进入补边模式（padInfo）。
+ * 选区越出画布时（官方 Selection.bounds 允许），先夹到画布内交集再扩展；
+ * 交集为空才报「选区不在画布内」。
  *
  * 注意：这里只保证目标比例，不要求原生宽高等于预设；送图前统一缩放到
  * 预设的精确尺寸（preset.width × preset.height）。
@@ -172,8 +189,6 @@ export const expandRectToAspect = (
   expandFactor: number = 1,
   debug?: ExpandDebug,
 ): ExpandedRegion => {
-  const selW = sel.right - sel.left;
-  const selH = sel.bottom - sel.top;
   debug?.({
     fn: "expandRectToAspect",
     stage: "entry",
@@ -182,28 +197,35 @@ export const expandRectToAspect = (
     canvasH,
     targetW,
     targetH,
-    selW,
-    selH,
+    selW: sel.right - sel.left,
+    selH: sel.bottom - sel.top,
     expandFactor,
-    overflowBranch: selW > canvasW || selH > canvasH,
+    overflowBranch: sel.right - sel.left > canvasW || sel.bottom - sel.top > canvasH,
   });
-  if (selW <= 0 || selH <= 0) {
+  if (sel.right - sel.left <= 0 || sel.bottom - sel.top <= 0) {
     throw new Error("选区为空");
-  }
-  if (selW > canvasW || selH > canvasH) {
-    debug?.({
-      fn: "expandRectToAspect",
-      stage: "throw-overflow",
-      sel: { ...sel },
-      canvasW,
-      canvasH,
-      selW,
-      selH,
-    });
-    throw new Error("选区超出画布范围");
   }
   if (!(targetW > 0) || !(targetH > 0)) {
     throw new Error("目标尺寸非法");
+  }
+  // capture 侧已把选区夹到画布内，这里兜底其他调用方（防御性夹取）。
+  const clipped = intersectRect(sel, {
+    left: 0,
+    top: 0,
+    right: canvasW,
+    bottom: canvasH,
+  });
+  const selW = clipped.right - clipped.left;
+  const selH = clipped.bottom - clipped.top;
+  debug?.({
+    fn: "expandRectToAspect",
+    stage: "clipped-to-canvas",
+    clipped: { ...clipped },
+    selW,
+    selH,
+  });
+  if (selW <= 0 || selH <= 0) {
+    throw new Error("选区不在画布内");
   }
 
   // 1. 先按系数以中心等比外扩（比例不变），再沿不足轴补到预设比例
@@ -223,8 +245,8 @@ export const expandRectToAspect = (
   }
 
   // 2. 以选区中心为中心摆放
-  let left = sel.left - Math.floor((w - selW) / 2);
-  let top = sel.top - Math.floor((h - selH) / 2);
+  let left = clipped.left - Math.floor((w - selW) / 2);
+  let top = clipped.top - Math.floor((h - selH) / 2);
   let right = left + w;
   let bottom = top + h;
 
@@ -249,8 +271,8 @@ export const expandRectToAspect = (
     fn: "expandRectToAspect",
     stage: "after-canvas-shift",
     bounds: { left, top, right, bottom },
-    deltaX: left - (sel.left - Math.floor((w - selW) / 2)),
-    deltaY: top - (sel.top - Math.floor((h - selH) / 2)),
+    deltaX: left - (clipped.left - Math.floor((w - selW) / 2)),
+    deltaY: top - (clipped.top - Math.floor((h - selH) / 2)),
   });
 
   let padLeft = 0;

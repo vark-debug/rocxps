@@ -389,6 +389,9 @@ export class QueueRunner {
               resultBase64,
               reqW: job.reqW,
               reqH: job.reqH,
+              // 短边自动补全清零元数据（旧队列条目缺省 → 不清零，旧行为）
+              originalBounds: job.originalBounds,
+              ...(job.maskAutoPad ? { maskAutoPad: job.maskAutoPad } : {}),
             });
       if (placed.documentMissing) {
         this.store.update(id, {
@@ -871,6 +874,7 @@ export const enqueueCapture = async (options: EnqueueOptions): Promise<QueueJob>
     originalBounds: capture.originalBounds,
     expanded: capture.expanded,
     captureRect: capture.captureRect,
+    ...(capture.maskAutoPad ? { maskAutoPad: capture.maskAutoPad } : {}),
     sizeMode: capture.sizeMode,
     presetId: capture.preset?.id ?? null,
     sendWidth: capture.sendWidth,

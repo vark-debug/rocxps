@@ -9,9 +9,11 @@ import {
 } from "./bitDepth";
 import { applyMaskAlpha, resizeRgba } from "./resize";
 import {
+  clearMaskPadBands,
   composeCanvasMask,
   computePlaceGeometry,
   cropPlane,
+  maskPadBands,
   outputSizeNote,
   planOutputFit,
 } from "./placeBackGeometry";
@@ -38,7 +40,7 @@ import {
   snapshotDocuments,
 } from "./placeBackDiag";
 import type { CaptureResult } from "./capture";
-import type { ExpandedRegion } from "./types";
+import type { ExpandedRegion, Rect } from "./types";
 import type { PlaceBackMode } from "../settings/types";
 import type { Document } from "photoshop/dom/Document";
 import type { Layer } from "photoshop/dom/Layer";
@@ -96,6 +98,12 @@ export interface PlaceBackInput {
   /** 请求尺寸（预设模式 = 预设宽高；custom = 换算结果或扩展区域尺寸）。仅用于输出尺寸校验提示。 */
   reqW: number;
   reqH: number;
+  /** 用户原始选区（文档坐标，可能越出画布）；与 maskAutoPad 一起用于清零补边条带。
+   *  旧历史条目 / 队列任务缺省，缺省时不清零（保持旧行为）。 */
+  originalBounds?: Rect;
+  /** Siliconed 短边自动补全元数据（含补全后选区范围 effectiveBounds）；
+   *  capture 把补边条带写进了送图蒙版白区，贴回时在这里清零。 */
+  maskAutoPad?: CaptureResult["maskAutoPad"];
 }
 
 export interface PlaceBackResult {
@@ -636,6 +644,23 @@ export const placeBack = async (input: PlaceBackInput): Promise<PlaceBackResult>
   const reqH = input.reqH;
   const geometry = computePlaceGeometry(expanded);
 
+  // 短边自动补全：capture 把补边条带写进了蒙版白区（送图需要）；
+  // 贴回时把条带从蒙版清零，白区回到用户原始选区，蒙版上/左缘不再被补边扩大。
+  // 仅在有 auto-pad 元数据的新任务生效；旧任务 / 队列旧条目缺省跳过（旧行为）。
+  const padBands =
+    input.originalBounds && input.maskAutoPad?.effectiveBounds
+      ? maskPadBands(input.originalBounds, input.maskAutoPad.effectiveBounds)
+      : [];
+  if (input.maskAutoPad) {
+    diagLog("[placeBackMask] padBands", {
+      stage: "padBands",
+      originalBounds: input.originalBounds ?? null,
+      maskAutoPad: input.maskAutoPad,
+      bands: padBands,
+      willClear: padBands.length > 0,
+    });
+  }
+
   if (
     input.mask.width !== expanded.width ||
     input.mask.height !== expanded.height
@@ -676,7 +701,7 @@ export const placeBack = async (input: PlaceBackInput): Promise<PlaceBackResult>
     geometry.outW,
     geometry.outH,
   );
-  const croppedMask = cropPlane(
+  let croppedMask = cropPlane(
     input.mask.data,
     1,
     expanded.width,
@@ -685,6 +710,29 @@ export const placeBack = async (input: PlaceBackInput): Promise<PlaceBackResult>
     geometry.outW,
     geometry.outH,
   );
+  if (padBands.length > 0) {
+    // cropPlane 无裁剪时原样返回输入数组：复制一份再改，避免污染调用方
+    // 仍持有的送图蒙版（custom 模式下 sendMask 与 mask 共享同一底层数组）。
+    if (croppedMask === input.mask.data) {
+      croppedMask = input.mask.data.slice();
+    }
+    clearMaskPadBands(
+      croppedMask,
+      geometry.outW,
+      geometry.outH,
+      geometry.targetLeft,
+      geometry.targetTop,
+      padBands,
+    );
+    diagLog("[placeBackMask] padBands-cleared", {
+      stage: "padBands-cleared",
+      bands: padBands,
+      targetLeft: geometry.targetLeft,
+      targetTop: geometry.targetTop,
+      outW: geometry.outW,
+      outH: geometry.outH,
+    });
+  }
 
   // 像素蒙版合成的降级素材（整块替换不需要，避免无谓的整图遍历）
   const maskedPixels =

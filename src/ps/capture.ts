@@ -29,7 +29,8 @@ import {
   toRgba,
 } from "./tileRead";
 import { convertRgbaProPhotoToSrgb } from "./colorConvert";
-import type { PadAmounts } from "./geometry";
+import { intersectRect, type PadAmounts } from "./geometry";
+import { maskPadBands } from "./placeBackGeometry";
 import type { Rect, ExpandedRegion } from "./types";
 import {
   DEFAULT_SIZE_MODE,
@@ -131,6 +132,9 @@ export interface CaptureResult {
     /** 补全前 / 后的蒙版发送短边（px）。 */
     bandBefore: number;
     bandAfter: number;
+    /** 补全后的选区范围（文档坐标）；capture 已把补边条带写进蒙版白区（送图需要），
+     *  贴回侧按 originalBounds 与它求条带并清零，白区回到用户原始选区。 */
+    effectiveBounds: Rect;
   };
 }
 
@@ -753,18 +757,22 @@ const captureMask = async (doc: Document, bounds: Rect): Promise<MaskData> => {
   const img = maskResult.imageData;
   try {
     const sb = maskResult.sourceBounds;
-    const srcW = sb.right - sb.left;
-    const srcH = sb.bottom - sb.top;
+    // getSelection 的返回区可能与请求区不符（个别宿主越出请求边界）：
+    // 夹回请求区内，保证 offX/offY 非负、padToSize 不越界写入。
+    const src = intersectRect(sb, bounds);
+    const srcW = src.right - src.left;
+    const srcH = src.bottom - src.top;
     const dstW = bounds.right - bounds.left;
     const dstH = bounds.bottom - bounds.top;
-    const offX = sb.left - bounds.left;
-    const offY = sb.top - bounds.top;
-    // DEBUG captureMask: 记录请求区与实际返回区，重点看 offY 是否为负。
+    const offX = src.left - bounds.left;
+    const offY = src.top - bounds.top;
+    // DEBUG captureMask: 记录请求区与实际返回区（含夹取后），重点看 offY 是否为负。
     diagLog("[captureMask] getSelection", {
       stage: "getSelection",
       docId: doc.id,
       requestedBounds: { ...bounds },
       sourceBounds: { ...sb },
+      clampedSource: { ...src },
       srcW,
       srcH,
       dstW,
@@ -773,6 +781,16 @@ const captureMask = async (doc: Document, bounds: Rect): Promise<MaskData> => {
       offY,
       padToSize: srcW !== dstW || srcH !== dstH,
     });
+    if (srcW <= 0 || srcH <= 0) {
+      // 无交集：返回全黑蒙版（无选区落在请求区内）
+      diagLog("[captureMask] getSelection-empty", {
+        stage: "getSelection-empty",
+        docId: doc.id,
+        sourceBounds: { ...sb },
+        requestedBounds: { ...bounds },
+      });
+      return { width: dstW, height: dstH, data: new Uint8Array(dstW * dstH) };
+    }
     const normalized = normalizeTo8(
       await img.getData({ chunky: true }),
       img.componentSize,
@@ -1106,19 +1124,9 @@ const fillMaskPadBands = (
   sel: Rect,
   padded: Rect,
 ): MaskData => {
-  const bands: Rect[] = [];
-  if (padded.left < sel.left) {
-    bands.push({ left: padded.left, right: sel.left, top: padded.top, bottom: padded.bottom });
-  }
-  if (padded.right > sel.right) {
-    bands.push({ left: sel.right, right: padded.right, top: padded.top, bottom: padded.bottom });
-  }
-  if (padded.top < sel.top) {
-    bands.push({ left: padded.left, right: padded.right, top: padded.top, bottom: sel.top });
-  }
-  if (padded.bottom > sel.bottom) {
-    bands.push({ left: padded.left, right: padded.right, top: sel.bottom, bottom: padded.bottom });
-  }
+  // 条带几何与贴回侧清零共用同一份纯函数（placeBackGeometry.maskPadBands），
+  // 两边必须严格一致：capture 写白、贴回收黑，白区才会回到用户原始选区。
+  const bands = maskPadBands(sel, padded);
   for (const band of bands) {
     const left = Math.max(0, band.left - region.left);
     const right = Math.min(mask.width, band.right - region.left);
@@ -1166,8 +1174,6 @@ export const captureSelection = async (
       const selection = await step("读取选区", () => readSelection());
       if (!selection) throw new Error("请先创建一个选区");
       const sel = selection.bounds;
-      const selW = sel.right - sel.left;
-      const selH = sel.bottom - sel.top;
       // DEBUG captureMask: 选区刚读到的原始 bounds；重点看 top/left/bottom/right 是否越界。
       diagLog("[captureMask] selection", {
         stage: "selection-read",
@@ -1175,13 +1181,27 @@ export const captureSelection = async (
         docWidth: selection.canvasWidth,
         docHeight: selection.canvasHeight,
         bounds: { ...sel },
-        selW,
-        selH,
+        selW: sel.right - sel.left,
+        selH: sel.bottom - sel.top,
         isTopNegative: sel.top < 0,
         isLeftNegative: sel.left < 0,
         isBottomOverflow: sel.bottom > selection.canvasHeight,
         isRightOverflow: sel.right > selection.canvasWidth,
       });
+      // 选区允许越出画布（官方 Selection.bounds 语义）：几何与蒙版一律按画布内
+      // 交集计算；originalBounds 仍保留原始 bounds 用于历史与诊断。
+      // 旧逻辑在 expandRect 内直接报「选区超出画布范围」，现允许越界选区继续。
+      const clippedSel = intersectRect(sel, {
+        left: 0,
+        top: 0,
+        right: selection.canvasWidth,
+        bottom: selection.canvasHeight,
+      });
+      if (clippedSel.right <= clippedSel.left || clippedSel.bottom <= clippedSel.top) {
+        throw new Error("选区不在画布内");
+      }
+      const selW = clippedSel.right - clippedSel.left;
+      const selH = clippedSel.bottom - clippedSel.top;
 
       // 2. 尺寸规划：预设模式按目标比例外扩；custom 保持旧的 32 独立对齐。
       //    Siliconed（maskPatchFloor）叠加蒙版短边约束：达标候选里换档 / 警告。
@@ -1202,7 +1222,7 @@ export const captureSelection = async (
       // 2.1 选区短边自动补全（Siliconed patch 路径）：蒙版发送短边不足安全线时
       //     沿短边方向扩展选区，而不是直接报错拒单。补出来的区域会一并送模型，
       //     贴回时按扩大后的蒙版显示。
-      let effectiveSel = sel;
+      let effectiveSel = clippedSel;
       let maskAutoPad: CaptureResult["maskAutoPad"];
       if (options.maskPatchFloor) {
         const bandBefore = maskSendShortSide(
@@ -1215,7 +1235,7 @@ export const captureSelection = async (
         );
         if (bandBefore < SILICONED_MASK_SAFE_SHORT) {
           const pad = padSelectionForMaskFloor(
-            sel,
+            clippedSel,
             selection.canvasWidth,
             selection.canvasHeight,
             expandFactor,
@@ -1228,6 +1248,8 @@ export const captureSelection = async (
               toShort: pad.shortSide,
               bandBefore,
               bandAfter: pad.after,
+              // 贴回侧按 originalBounds 与它的差集清零补边条带
+              effectiveBounds: { ...pad.rect },
             };
             // 补全后已不狭长，旧的「所有预设都偏窄」提示换成补全说明
             for (let i = sizeWarnings.length - 1; i >= 0; i--) {
@@ -1389,8 +1411,9 @@ export const captureSelection = async (
       }
       // 5.1 短边自动补全：把补出来的两条短边带写进蒙版白区，
       //     让 CLI 依据蒙版 bbox 裁出的块短边真正变宽。
+      //     贴回侧会按 maskAutoPad.effectiveBounds 把条带清零，白区回到原选区。
       if (maskAutoPad) {
-        mask = fillMaskPadBands(mask, expanded.bounds, sel, effectiveSel);
+        mask = fillMaskPadBands(mask, expanded.bounds, clippedSel, effectiveSel);
       }
       // 6. 送图尺寸：预设模式缩放到预设精确宽高；custom 沿用扩展区域尺寸。
       //    mask 保持原生尺寸（贴回按它裁剪/合成），sendMask 与送图同几何。
@@ -1476,7 +1499,7 @@ export const captureSelection = async (
         sendMask,
         maskPngBase64,
         captureRect: expanded.bounds,
-        padAmounts: padAmountsOf(sel, expanded),
+        padAmounts: padAmountsOf(clippedSel, expanded),
         sizeWarnings,
         selectionExpand: expandFactor,
         ...(maskAutoPad ? { maskAutoPad } : {}),

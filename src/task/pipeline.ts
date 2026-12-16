@@ -159,5 +159,8 @@ export const placeBackResult = async (
     // 请求尺寸只用于「输出尺寸校验」提示；几何一律按实际输出尺寸缩放
     reqW: gen.request ? gen.request.reqW : gen.capture.sendWidth,
     reqH: gen.request ? gen.request.reqH : gen.capture.sendHeight,
+    // 短边自动补全清零元数据（无补全时 maskAutoPad 为空，贴回不做清零）
+    originalBounds: gen.capture.originalBounds,
+    ...(gen.capture.maskAutoPad ? { maskAutoPad: gen.capture.maskAutoPad } : {}),
   });
 };

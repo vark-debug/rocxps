@@ -137,7 +137,33 @@ describe("expandRectToMultiple", () => {
     assert.throws(() => expandRectToMultiple(rect(10, 10, 10, 10), 100, 100));
   });
 
-  it("选区超出画布抛错", () => {
-    assert.throws(() => expandRectToMultiple(rect(0, 0, 101, 50), 100, 100));
+  it("越出画布：夹到画布内交集再扩展（补边模式）", () => {
+    // 选区右缘超出画布 1px：夹成 100x50 再扩展，w32=128 > 100 → 左右各补 14
+    const sel = rect(0, 0, 101, 50);
+    const r = expandRectToMultiple(sel, 100, 100);
+    assert.deepEqual(r.bounds, rect(-14, 0, 114, 64));
+    assert.deepEqual(r.padInfo, {
+      padLeft: 14,
+      padTop: 0,
+      padRight: 14,
+      padBottom: 0,
+      width: 128,
+      height: 64,
+    });
+    assertInvariants(r, rect(0, 0, 100, 50));
+  });
+
+  it("底部越出画布：夹到画布内交集再扩展（不补边）", () => {
+    const r = expandRectToMultiple(rect(10, 50, 90, 120), 100, 100);
+    assert.deepEqual(r.bounds, rect(2, 36, 98, 100));
+    assert.equal(r.padInfo, undefined);
+    assertInvariants(r, rect(10, 50, 90, 100));
+  });
+
+  it("交集为空抛「选区不在画布内」", () => {
+    assert.throws(
+      () => expandRectToMultiple(rect(200, 200, 300, 300), 100, 100),
+      /选区不在画布内/,
+    );
   });
 });

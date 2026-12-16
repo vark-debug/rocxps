@@ -274,3 +274,78 @@ export const computeExpandPlaceGeometry = (
     logicalHeight,
   };
 };
+
+/**
+ * 短边自动补全相对原选区扩出的补边条带（文档坐标，右/下开区间）。
+ *
+ * Siliconed patch 路径为满足送图蒙版短边下限，会把选区外扩到
+ * effectiveBounds；capture 侧按这些条带把送图蒙版写成白色（fillMaskPadBands），
+ * 否则送图蒙版白区 bbox 不满足短边要求。代价是同一份贴回蒙版也被条带污染，
+ * 贴回侧要用同一几何把条带清零（clearMaskPadBands），白区回到用户原始选区。
+ * 条带只出现在 padded 超出 sel 的方向；上下条带横跨 padded 全宽（与
+ * capture 侧历史行为一致，与左右条带重叠的四角先白后黑，结果同为黑）。
+ */
+export const maskPadBands = (sel: Rect, padded: Rect): Rect[] => {
+  const bands: Rect[] = [];
+  if (padded.left < sel.left) {
+    bands.push({
+      left: padded.left,
+      right: sel.left,
+      top: padded.top,
+      bottom: padded.bottom,
+    });
+  }
+  if (padded.right > sel.right) {
+    bands.push({
+      left: sel.right,
+      right: padded.right,
+      top: padded.top,
+      bottom: padded.bottom,
+    });
+  }
+  if (padded.top < sel.top) {
+    bands.push({
+      left: padded.left,
+      right: padded.right,
+      top: padded.top,
+      bottom: sel.top,
+    });
+  }
+  if (padded.bottom > sel.bottom) {
+    bands.push({
+      left: padded.left,
+      right: padded.right,
+      top: sel.bottom,
+      bottom: padded.bottom,
+    });
+  }
+  return bands;
+};
+
+/**
+ * 把补边条带从贴回蒙版中清零（原位修改）。
+ *
+ * mask 是 cropPlane 裁掉补边后的画布内蒙版，覆盖文档坐标
+ * [targetLeft, targetLeft+outW) × [targetTop, targetTop+outH)
+ * （computePlaceGeometry 的输出）；条带按交集清零，完全在区域外的条带
+ * 是空操作。清零后白区回到用户原始选区，蒙版上缘不再向上扩。
+ */
+export const clearMaskPadBands = (
+  mask: Uint8Array,
+  outW: number,
+  outH: number,
+  targetLeft: number,
+  targetTop: number,
+  bands: readonly Rect[],
+): void => {
+  for (const band of bands) {
+    const left = Math.max(0, band.left - targetLeft);
+    const right = Math.min(outW, band.right - targetLeft);
+    const top = Math.max(0, band.top - targetTop);
+    const bottom = Math.min(outH, band.bottom - targetTop);
+    if (right <= left || bottom <= top) continue;
+    for (let y = top; y < bottom; y++) {
+      mask.fill(0, y * outW + left, y * outW + right);
+    }
+  }
+};

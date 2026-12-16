@@ -45,6 +45,20 @@ describe("queueStore 序列化", () => {
     assert.equal(parsed.jobs[0].error, "网络错误");
   });
 
+  it("maskAutoPad（含 effectiveBounds）随队列持久化，旧条目缺省", () => {
+    const maskAutoPad = {
+      fromShort: 1576,
+      toShort: 4739,
+      bandBefore: 128,
+      bandAfter: 384,
+      effectiveBounds: { left: 524, top: 3866, right: 12370, bottom: 8605 },
+    };
+    const jobs = [job({ id: "a", maskAutoPad }), job({ id: "b" })];
+    const parsed = parseQueue(serializeQueue(jobs));
+    assert.deepEqual(parsed.jobs[0].maskAutoPad, maskAutoPad);
+    assert.equal(parsed.jobs[1].maskAutoPad, undefined, "旧任务无该字段 → 贴回不清零");
+  });
+
   it("暂停状态随队列持久化（缺省 false 兼容旧文件）", () => {
     const jobs = [job({ id: "a" })];
     assert.equal(parseQueue(serializeQueue(jobs)).paused, false);

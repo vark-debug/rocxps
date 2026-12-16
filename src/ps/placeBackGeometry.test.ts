@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { computeExpandPlaceGeometry, computePlaceGeometry, composeCanvasMask, cropPlane } from "./placeBackGeometry";
+import { computeExpandPlaceGeometry, computePlaceGeometry, clearMaskPadBands, composeCanvasMask, cropPlane, maskPadBands } from "./placeBackGeometry";
 import { expandRectToMultiple } from "./geometry";
 import { CAPTURE_ALIGN } from "./align";
 import type { ExpandedRegion, Rect } from "./types";
@@ -382,5 +382,98 @@ describe("computeExpandPlaceGeometry（阔图贴回几何）", () => {
       () => computeExpandPlaceGeometry(0, 400, rect(0, 0, 100, 100), pads(0, 0, 0, 0)),
       /非法/,
     );
+  });
+});
+
+describe("maskPadBands（短边自动补全条带）", () => {
+  it("四边都补：返回左右上下四条带（右/下开区间）", () => {
+    const bands = maskPadBands(rect(10, 20, 30, 40), rect(2, 8, 44, 56));
+    assert.deepEqual(bands, [
+      rect(2, 8, 10, 56), // 左
+      rect(30, 8, 44, 56), // 右
+      rect(2, 8, 44, 20), // 上（横跨全宽）
+      rect(2, 40, 44, 56), // 下（横跨全宽）
+    ]);
+  });
+
+  it("未补全：无条带", () => {
+    assert.deepEqual(maskPadBands(rect(10, 20, 30, 40), rect(10, 20, 30, 40)), []);
+  });
+
+  it("真实 bug 场景：底部越界选区只补出顶部一条带", () => {
+    // 用户选区 bottom 越出画布（8818 > 8605）；短边自动补全向上扩到 3866
+    const sel = rect(524, 7242, 12370, 8818);
+    const effective = rect(524, 3866, 12370, 8605);
+    assert.deepEqual(maskPadBands(sel, effective), [
+      rect(524, 3866, 12370, 7242),
+    ]);
+  });
+});
+
+describe("clearMaskPadBands（贴回蒙版清零条带）", () => {
+  const sample = (data: Uint8Array, w: number, x: number, y: number): number =>
+    data[y * w + x];
+
+  it("清零后白区回到原始选区（真实 bug 场景按 1/100 缩放）", () => {
+    // 画布 129x86，原始选区 y ∈ [72,86)（bottom 越界裁到 86），
+    // 补全后 effectiveSel y ∈ [39,86)：capture 把 y ∈ [39,72) 的条带写白
+    const canvasW = 129;
+    const canvasH = 86;
+    const mask = new Uint8Array(canvasW * canvasH);
+    for (let y = 0; y < canvasH; y++) {
+      for (let x = 0; x < canvasW; x++) {
+        mask[y * canvasW + x] = x >= 5 && x < 124 && y >= 39 ? 255 : 0;
+      }
+    }
+    const bands = maskPadBands(rect(5, 72, 124, 88), rect(5, 39, 124, 86));
+    clearMaskPadBands(mask, canvasW, canvasH, 0, 0, bands);
+
+    // 条带（y < 72）必须全黑
+    for (let y = 0; y < 72; y++) {
+      for (let x = 0; x < canvasW; x++) {
+        assert.equal(sample(mask, canvasW, x, y), 0, `(${x},${y}) 应为黑`);
+      }
+    }
+    // 白区从原始选区 top=72 开始，x ∈ [5,124)
+    for (let y = 72; y < canvasH; y++) {
+      for (let x = 0; x < canvasW; x++) {
+        assert.equal(
+          sample(mask, canvasW, x, y),
+          x >= 5 && x < 124 ? 255 : 0,
+          `(${x},${y}) 白区应与原始选区一致`,
+        );
+      }
+    }
+  });
+
+  it("按 targetLeft/Top 偏移映射，只清与裁剪区域的交集", () => {
+    // 裁剪后蒙版覆盖文档坐标 x ∈ [0,100), y ∈ [42,74)
+    const outW = 100;
+    const outH = 32;
+    const targetLeft = 0;
+    const targetTop = 42;
+    const mask = new Uint8Array(outW * outH).fill(255);
+    const sel = rect(10, 55, 90, 70);
+    const effective = rect(2, 48, 98, 72);
+    const bands = maskPadBands(sel, effective);
+    clearMaskPadBands(mask, outW, outH, targetLeft, targetTop, bands);
+
+    // 条带内（文档坐标）为黑：左带 x<10、右带 x>=90、上带 y∈[48,55)、下带 y∈[70,72)
+    assert.equal(sample(mask, outW, 5, 8), 0); // 文档 (5,50) 左带
+    assert.equal(sample(mask, outW, 95, 8), 0); // 文档 (95,50) 右带
+    assert.equal(sample(mask, outW, 50, 9), 0); // 文档 (50,51) 上带
+    assert.equal(sample(mask, outW, 50, 29), 0); // 文档 (50,71) 下带
+    // 原始选区内未被触碰
+    assert.equal(sample(mask, outW, 10, 18), 255); // 文档 (10,60)
+    assert.equal(sample(mask, outW, 89, 19), 255); // 文档 (89,61)
+    // 条带外的区域（蒙版顶部/底部各 6px）未被触碰
+    assert.equal(sample(mask, outW, 5, 0), 255); // 文档 (5,42)
+    assert.equal(sample(mask, outW, 5, 31), 255); // 文档 (5,73)
+  });
+
+  it("条带完全在区域外时空操作", () => {
+    const mask = new Uint8Array(4 * 4).fill(255);
+    clearMaskPadBands(mask, 4, 4, 10, 10, [rect(0, 0, 4, 4)]);
+    assert.deepEqual([...mask], new Array(16).fill(255));
   });
 });
