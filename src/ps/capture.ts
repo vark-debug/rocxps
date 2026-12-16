@@ -13,6 +13,7 @@ import {
 import {
   BUILD_STAMP,
   diagKey,
+  diagLog,
   ensureDiagSession,
   errText,
   isDiagEnabled,
@@ -758,6 +759,20 @@ const captureMask = async (doc: Document, bounds: Rect): Promise<MaskData> => {
     const dstH = bounds.bottom - bounds.top;
     const offX = sb.left - bounds.left;
     const offY = sb.top - bounds.top;
+    // DEBUG captureMask: 记录请求区与实际返回区，重点看 offY 是否为负。
+    diagLog("[captureMask] getSelection", {
+      stage: "getSelection",
+      docId: doc.id,
+      requestedBounds: { ...bounds },
+      sourceBounds: { ...sb },
+      srcW,
+      srcH,
+      dstW,
+      dstH,
+      offX,
+      offY,
+      padToSize: srcW !== dstW || srcH !== dstH,
+    });
     const normalized = normalizeTo8(
       await img.getData({ chunky: true }),
       img.componentSize,
@@ -1153,6 +1168,20 @@ export const captureSelection = async (
       const sel = selection.bounds;
       const selW = sel.right - sel.left;
       const selH = sel.bottom - sel.top;
+      // DEBUG captureMask: 选区刚读到的原始 bounds；重点看 top/left/bottom/right 是否越界。
+      diagLog("[captureMask] selection", {
+        stage: "selection-read",
+        docId: doc.id,
+        docWidth: selection.canvasWidth,
+        docHeight: selection.canvasHeight,
+        bounds: { ...sel },
+        selW,
+        selH,
+        isTopNegative: sel.top < 0,
+        isLeftNegative: sel.left < 0,
+        isBottomOverflow: sel.bottom > selection.canvasHeight,
+        isRightOverflow: sel.right > selection.canvasWidth,
+      });
 
       // 2. 尺寸规划：预设模式按目标比例外扩；custom 保持旧的 32 独立对齐。
       //    Siliconed（maskPatchFloor）叠加蒙版短边约束：达标候选里换档 / 警告。
@@ -1213,6 +1242,23 @@ export const captureSelection = async (
       }
       const effW = effectiveSel.right - effectiveSel.left;
       const effH = effectiveSel.bottom - effectiveSel.top;
+      // DEBUG captureMask: 记录进入几何函数的输入；若有短边自动补全，同时看 original/effective。
+      const expandDebug = (event: Record<string, unknown>) => {
+        try {
+          diagLog("[expandRect]", { docId: doc.id, ...event });
+        } catch {
+          // 诊断失败不影响捕获
+        }
+      };
+      diagLog("[captureMask] effectiveSel", {
+        stage: "before-expand",
+        docId: doc.id,
+        original: { ...sel },
+        effective: { ...effectiveSel },
+        canvasW: selection.canvasWidth,
+        canvasH: selection.canvasHeight,
+        maskAutoPad: maskAutoPad ?? null,
+      });
 
       const expanded = preset
         ? expandRectToAspect(
@@ -1222,6 +1268,7 @@ export const captureSelection = async (
             preset.width,
             preset.height,
             expandFactor,
+            expandDebug,
           )
         : expandRectToMultiple(
             effectiveSel,
@@ -1229,6 +1276,7 @@ export const captureSelection = async (
             selection.canvasHeight,
             undefined,
             expandFactor,
+            expandDebug,
           );
 
       // Siliconed patch 路径校验：自动补全后仍不足才拦截 / 警告
@@ -1268,6 +1316,17 @@ export const captureSelection = async (
       );
       const offX = clip.left - expanded.bounds.left;
       const offY = clip.top - expanded.bounds.top;
+      // DEBUG captureMask: 记录扩展区/裁剪区及其偏移，和 captureMask 的 requestedBounds 对照。
+      diagLog("[captureMask] clip", {
+        stage: "clip",
+        docId: doc.id,
+        expandedBounds: { ...expanded.bounds },
+        clip: { ...clip },
+        offX,
+        offY,
+        canvasW: selection.canvasWidth,
+        canvasH: selection.canvasHeight,
+      });
 
       // 3. 蒙版捕获（必须在改动选区之前；dispose 已在内部完成，释放槽位后再读像素）
       let mask = await step("读取蒙版", () => captureMask(doc, clip));

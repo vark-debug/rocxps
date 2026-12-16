@@ -1,6 +1,9 @@
 import { CAPTURE_ALIGN, alignUp } from "./align";
 import type { ExpandedRegion, PadInfo, Rect } from "./types";
 
+/** DEBUG captureMask: 只读诊断回调，不参与几何计算。 */
+type ExpandDebug = (event: Record<string, unknown>) => void;
+
 /** Siliconed 取景外扩系数：以选区中心等比放大，只扩不缩（仅 Siliconed 使用）。 */
 export const SILICONED_SELECTION_EXPAND = 1.4;
 
@@ -32,13 +35,34 @@ export const expandRectToMultiple = (
   canvasH: number,
   align: number = CAPTURE_ALIGN,
   expandFactor: number = 1,
+  debug?: ExpandDebug,
 ): ExpandedRegion => {
   const selW = sel.right - sel.left;
   const selH = sel.bottom - sel.top;
+  debug?.({
+    fn: "expandRectToMultiple",
+    stage: "entry",
+    sel: { ...sel },
+    canvasW,
+    canvasH,
+    selW,
+    selH,
+    expandFactor,
+    overflowBranch: selW > canvasW || selH > canvasH,
+  });
   if (selW <= 0 || selH <= 0) {
     throw new Error("选区为空");
   }
   if (selW > canvasW || selH > canvasH) {
+    debug?.({
+      fn: "expandRectToMultiple",
+      stage: "throw-overflow",
+      sel: { ...sel },
+      canvasW,
+      canvasH,
+      selW,
+      selH,
+    });
     throw new Error("选区超出画布范围");
   }
 
@@ -73,6 +97,13 @@ export const expandRectToMultiple = (
     top -= bottom - canvasH;
     bottom = canvasH;
   }
+  debug?.({
+    fn: "expandRectToMultiple",
+    stage: "after-canvas-shift",
+    bounds: { left, top, right, bottom },
+    deltaX: left - (sel.left - Math.floor(dx / 2)),
+    deltaY: top - (sel.top - Math.floor(dy / 2)),
+  });
 
   let padLeft = 0;
   let padTop = 0;
@@ -102,6 +133,15 @@ export const expandRectToMultiple = (
     throw new Error(`${align} 整除扩展计算异常`);
   }
 
+  debug?.({
+    fn: "expandRectToMultiple",
+    stage: "final",
+    bounds: { left, top, right, bottom },
+    width,
+    height,
+    padInfo: padInfo ?? null,
+  });
+
   return {
     bounds: { left, top, right, bottom },
     width,
@@ -130,13 +170,36 @@ export const expandRectToAspect = (
   targetW: number,
   targetH: number,
   expandFactor: number = 1,
+  debug?: ExpandDebug,
 ): ExpandedRegion => {
   const selW = sel.right - sel.left;
   const selH = sel.bottom - sel.top;
+  debug?.({
+    fn: "expandRectToAspect",
+    stage: "entry",
+    sel: { ...sel },
+    canvasW,
+    canvasH,
+    targetW,
+    targetH,
+    selW,
+    selH,
+    expandFactor,
+    overflowBranch: selW > canvasW || selH > canvasH,
+  });
   if (selW <= 0 || selH <= 0) {
     throw new Error("选区为空");
   }
   if (selW > canvasW || selH > canvasH) {
+    debug?.({
+      fn: "expandRectToAspect",
+      stage: "throw-overflow",
+      sel: { ...sel },
+      canvasW,
+      canvasH,
+      selW,
+      selH,
+    });
     throw new Error("选区超出画布范围");
   }
   if (!(targetW > 0) || !(targetH > 0)) {
@@ -182,6 +245,13 @@ export const expandRectToAspect = (
     top -= bottom - canvasH;
     bottom = canvasH;
   }
+  debug?.({
+    fn: "expandRectToAspect",
+    stage: "after-canvas-shift",
+    bounds: { left, top, right, bottom },
+    deltaX: left - (sel.left - Math.floor((w - selW) / 2)),
+    deltaY: top - (sel.top - Math.floor((h - selH) / 2)),
+  });
 
   let padLeft = 0;
   let padTop = 0;
@@ -210,6 +280,15 @@ export const expandRectToAspect = (
   if (width !== w || height !== h) {
     throw new Error("目标比例扩展计算异常");
   }
+
+  debug?.({
+    fn: "expandRectToAspect",
+    stage: "final",
+    bounds: { left, top, right, bottom },
+    width,
+    height,
+    padInfo: padInfo ?? null,
+  });
 
   return {
     bounds: { left, top, right, bottom },
